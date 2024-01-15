@@ -103,6 +103,19 @@ $ cd /somewhere
 $ nim c gitnim/gitnim.nim
 ```
 
+### Synchronize **gitnim**
+
+Run `git nim` to initialize the `dist` subdirectory and fetch the available
+versions of the compiler.
+
+```bash
+$ git nim
+```
+
+If you skip this step, it is very likely that you will be unable to build any
+programs that rely upon the Nim compiler library, which are somewhat common.
+
+
 ## Usage
 
 ### List Available Releases
