@@ -4,8 +4,9 @@
 ![version-1-0](https://img.shields.io/badge/nim-1.0.11-informational?style=flat&logo=nim)
 ![version-1-2](https://img.shields.io/badge/nim-1.2.13-informational?style=flat&logo=nim)
 ![version-1-4](https://img.shields.io/badge/nim-1.4.9-informational?style=flat&logo=nim)
-![version-1-6](https://img.shields.io/badge/nim-1.6.1-informational?style=flat&logo=nim)
-![devel](https://img.shields.io/badge/nim-1.7.1-informational?style=flat&logo=nim)
+![version-1-6](https://img.shields.io/badge/nim-1.6.11-informational?style=flat&logo=nim)
+![version-2-0](https://img.shields.io/badge/nim-2.0.3-informational?style=flat&logo=nim)
+![devel](https://img.shields.io/badge/nim-2.1.1-informational?style=flat&logo=nim)
 [![License](https://img.shields.io/badge/license-MIT-brightgreen)](#license)
 [![Matrix](https://img.shields.io/badge/chat-on%20matrix-brightgreen)](https://matrix.to/#/#disruptek:matrix.org)
 
