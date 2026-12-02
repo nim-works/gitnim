@@ -1,78 +1,75 @@
 name: CI
 on:
-  schedule:
-    - cron: '30 5 * * *'
-
   push:
     branches:
       - master
-    paths:
-      - '**.cfg'
-      - '**.nims'
-      - '**.nim'
-      - '**.nimble'
-      - 'tests/**'
-      - '.github/workflows/ci.yml'
   pull_request:
-    branches:
-      - '*'
-    paths:
-      - '**.cfg'
-      - '**.nims'
-      - '**.nim'
-      - '**.nimble'
-      - 'tests/**'
-      - '.github/workflows/ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  build:
+  test:
     strategy:
       fail-fast: false
       matrix:
-        os: ['windows-latest', 'macos-latest', 'ubuntu-latest']
-        nim: ['devel', 'version-1-6', 'version-1-4', 'version-1-2', 'version-1-0']
-    name: '${{ matrix.os }} (${{ matrix.nim }})'
-    runs-on: ${{ matrix.os }}
+        nim: ['version-2-2', 'version-2-4', 'devel']
+    name: 'tests (${{ matrix.nim }})'
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v2
-        with:
-          path: ci
+        uses: actions/checkout@v4
 
-      - name: Setup Nim
-        uses: alaviss/setup-nim@0.1.1
-        with:
-          path: nim
-          version: ${{ matrix.nim }}
-
-      - name: Run tests
-        shell: bash
+      - name: Install Nim
         run: |
-          cd ci
-          nimble --accept install
-          nimble test
+          curl -fsSL -o "$RUNNER_TEMP/nim.tar.xz" \
+            "https://github.com/nim-lang/nightlies/releases/download/latest-${{ matrix.nim }}/linux_x64.tar.xz"
+          tar -xJf "$RUNNER_TEMP/nim.tar.xz" -C "$RUNNER_TEMP"
+          echo "$(echo "$RUNNER_TEMP"/nim-*/bin)" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: |
+          nim --version
+          nim c --define:release --hints:off --out:git-nim gitnim.nim
+          nim c --define:release --hints:off --out:gitnim-admin gitnim_admin.nim
+
+      - name: Test
+        run: |
+          for file in tests/t*.nim; do
+            nim c --run --hints:off "$file"
+          done
+
+  docs:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nim
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/nim.tar.xz" \
+            "https://github.com/nim-lang/nightlies/releases/download/latest-version-2-4/linux_x64.tar.xz"
+          tar -xJf "$RUNNER_TEMP/nim.tar.xz" -C "$RUNNER_TEMP"
+          echo "$(echo "$RUNNER_TEMP"/nim-*/bin)" >> "$GITHUB_PATH"
 
       - name: Build docs
-        if: ${{ matrix.docs }} == 'true'
-        shell: bash
         run: |
-          cd ci
-          branch=${{ github.ref }}
-          branch=${branch##*/}
-          nim doc --project --define:docs --path="." \
+          nim doc --project --hints:off --outdir:htmldocs \
             '--git.url:https://github.com/${{ github.repository }}' \
             '--git.commit:${{ github.sha }}' \
-            "--git.devel:$branch" \
+            '--git.devel:master' \
             gitnim.nim
-          # Ignore failures for older Nim
-          cp docs/{the,}index.html || true
+          cp htmldocs/theindex.html htmldocs/index.html
+          cp docs/*.svg htmldocs/
 
       - name: Publish docs
-        if: >
-          github.event_name == 'push' && github.ref == 'refs/heads/master' &&
-          matrix.os == 'ubuntu-latest' && matrix.nim == 'devel'
-        uses: crazy-max/ghaction-github-pages@v1
+        uses: peaceiris/actions-gh-pages@v4
         with:
-          build_dir: ci/docs
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: htmldocs
+          cname: gitnim.com

@@ -1,0 +1,108 @@
+name: Release
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'One channel, such as devel; empty for every channel'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      channels: ${{ steps.channels.outputs.channels }}
+    steps:
+      - name: Checkout the tools
+        uses: actions/checkout@v4
+
+      - name: Install Nim
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/nim.tar.xz" \
+            "https://github.com/nim-lang/nightlies/releases/download/latest-version-2-4/linux_x64.tar.xz"
+          tar -xJf "$RUNNER_TEMP/nim.tar.xz" -C "$RUNNER_TEMP"
+          echo "$(echo "$RUNNER_TEMP"/nim-*/bin)" >> "$GITHUB_PATH"
+
+      - name: Build gitnim-admin
+        run: nim c --define:release --hints:off --out:gitnim-admin gitnim_admin.nim
+
+      - name: Choose the channels
+        id: channels
+        env:
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          if [ -n "$CHANNEL" ]; then
+            case "$CHANNEL" in
+              *[!A-Za-z0-9.-]*) echo "bad channel: $CHANNEL" >&2; exit 1 ;;
+            esac
+            echo "channels=[\"$CHANNEL\"]" >> "$GITHUB_OUTPUT"
+          else
+            echo "channels=$(./gitnim-admin channels --source:HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    needs: plan
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        channel: ${{ fromJSON(needs.plan.outputs.channels) }}
+    name: 'release (${{ matrix.channel }})'
+    runs-on: ubuntu-latest
+    env:
+      COMMUNITY_TOKEN: ${{ secrets.COMMUNITY_TOKEN }}
+    steps:
+      - name: Checkout the tools
+        uses: actions/checkout@v4
+        with:
+          path: tools
+
+      - name: Checkout a release clone
+        uses: actions/checkout@v4
+        with:
+          path: site
+          ref: master
+          fetch-depth: 1
+
+      - name: Install Nim
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/nim.tar.xz" \
+            "https://github.com/nim-lang/nightlies/releases/download/latest-version-2-4/linux_x64.tar.xz"
+          tar -xJf "$RUNNER_TEMP/nim.tar.xz" -C "$RUNNER_TEMP"
+          echo "$(echo "$RUNNER_TEMP"/nim-*/bin)" >> "$GITHUB_PATH"
+
+      - name: Build gitnim-admin
+        run: nim c --define:release --hints:off --out:gitnim-admin tools/gitnim_admin.nim
+
+      - name: Configure git
+        run: |
+          git -C site config user.name "github-actions[bot]"
+          git -C site config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -n "$COMMUNITY_TOKEN" ]; then
+            git config --global \
+              url."https://x-access-token:${COMMUNITY_TOKEN}@github.com/nim-works/dist".insteadOf \
+              "https://github.com/nim-works/dist"
+          fi
+
+      - name: Release
+        id: release
+        run: |
+          outcome=$(./gitnim-admin release "${{ matrix.channel }}" --repo:site)
+          echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
+
+      - name: Verify
+        if: steps.release.outputs.outcome == 'released'
+        run: ./gitnim-admin verify --repo:site
+
+      - name: Publish
+        if: steps.release.outputs.outcome == 'released'
+        run: ./gitnim-admin publish "${{ matrix.channel }}" --repo:site
