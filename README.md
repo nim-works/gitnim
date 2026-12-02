@@ -6,8 +6,10 @@ gitnim installs Nim and switches between Nim versions with git.
 
 This repository has one branch for each Nim release, such as `2.4.3`. A
 branch holds the files of the upstream Nim nightly build for that release.
-Tags such as `devel`, `stable` and `version-2-4` point at release branches,
-and they move when new builds arrive. The `master` branch holds only the
+Tags such as `stable` and `version-2-4` point at release branches, and they
+move when new builds arrive. The `devel` tag does not move for now: upstream
+devel builds report the same version as `version-2-4`, and release branches
+are named by version. The `master` branch holds only the
 gitnim tools.
 
 The `git nim` command lists the releases and switches between them.
