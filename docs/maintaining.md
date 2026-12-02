@@ -153,6 +153,8 @@ branch of it lists the modules that work with one Nim version.
    wanted.
 3. Move each directory to `.attic/` if its name does not start with a period
    and the distribution does not track it. A tracked directory never moves.
+   The local `info/exclude` of the distribution lists `/.attic/`, so the
+   attic is not untracked content.
 
 ## `release.ini`
 
@@ -221,9 +223,12 @@ Print the channel names as a JSON array, for a CI matrix.
    work tree with the tarball without `bin/`, the overlay, the lock, the
    `gitnim/` copy of the source tree, `.gitmodules` and the gitlink.
 8. If the base is the branch `<version>` and the new tree equals its tree, stop
-   and report that nothing changed.
+   and print `unchanged`.
 9. Commit with the subject `nightly <date>` and the trailer
-   `Nightly: <dated release>`. Move each tag of the channel to the commit.
+   `Nightly: <dated release>`. Move each tag of the channel to the commit, and
+   print `released`.
+
+Only the outcome goes to stdout; the log goes to stderr.
 
 ### `gitnim-admin verify`
 
@@ -239,19 +244,23 @@ Check the release that is checked out:
 
 1. Fail if a tag of the channel does not point at `HEAD`.
 2. If the community repository does not have the branch of the submodule,
-   push `refs/gitnim/community/<version>` to it.
+   push the commit that the gitlink records to that branch.
 3. Push `HEAD` to the branch, then push the tags of the channel with force.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` builds both programs and runs the tests for each
-push and pull request, with several Nim versions.
+`.github/workflows/ci.yml` builds both programs and runs the tests on Linux
+with the `version-2-2`, `version-2-4` and `devel` nightlies. It runs for each
+pull request and each push to `master`. After a push to `master`, it publishes
+the API documentation to the `gh-pages` branch, which serves gitnim.com.
 
 `.github/workflows/release.yml` runs each week and on demand. For each channel,
-it runs `release`, then `verify`, then `publish`. A channel whose upstream
-build did not change makes no commit. The workflow needs the secret
-`COMMUNITY_TOKEN` to create branches in nim-works/dist; without the secret,
-`publish` fails when a new branch is necessary.
+it runs `release`. If that prints `released`, it runs `verify`, then
+`publish`. The workflow needs the secret `COMMUNITY_TOKEN` to create branches
+in nim-works/dist; without the secret, `publish` fails when a new branch is
+necessary.
+
+Both programs build with `nim.cfg` at the root, which puts `src/` on the path.
 
 ## Tests
 
