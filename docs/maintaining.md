@@ -128,7 +128,9 @@ The site is the parent of the directory that holds the running program.
 
 ### `git nim REF`
 
-1. Fail if `REF` does not name a commit.
+1. Fail if `REF` names no commit, and no single remote has a branch named
+   `REF`. In the second case, `git checkout` makes a local branch that tracks
+   the remote one, so `git nim 2.4.3` works in a fresh clone.
 2. Deinitialize each submodule of `HEAD` whose path is not a submodule in
    `REF`. This lets a legacy `dist` submodule give way to the tracked `dist/`
    of a newer branch.
