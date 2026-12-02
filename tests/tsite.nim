@@ -7,7 +7,9 @@ import fixtures, sitefixture
 
 proc open(f: Fixture): Site = newSite(f.site, testConfig)
 
-proc community(f: Fixture): string = f.site / "community"
+proc installed(f: Fixture): string =
+  ## the community submodule of the site, not its origin
+  f.site / "community"
 
 proc head(dir: string): string = git(dir, "rev-parse", "HEAD")
 
@@ -41,34 +43,34 @@ suite "switch":
       let f = newFixture(tmp)
       let s = f.open
       s.switch "9.9.1"
-      check head(f.community) == f.c1
-      check fileExists(f.community / "alpha" / "alpha.nim")
-      check fileExists(f.community / "beta" / "beta.nim")
+      check head(f.installed) == f.c1
+      check fileExists(f.installed / "alpha" / "alpha.nim")
+      check fileExists(f.installed / "beta" / "beta.nim")
       s.switch "9.9.2"
-      check head(f.community) == f.c2
-      check fileExists(f.community / "gamma" / "gamma.nim")
-      check not dirExists(f.community / "beta")
-      check fileExists(f.community / ".attic" / "beta" / "beta.nim")
+      check head(f.installed) == f.c2
+      check fileExists(f.installed / "gamma" / "gamma.nim")
+      check not dirExists(f.installed / "beta")
+      check fileExists(f.installed / ".attic" / "beta" / "beta.nim")
 
   test "a module comes back from the attic":
     withTempDir tmp:
       let f = newFixture(tmp)
       let s = f.open
       s.switch "9.9.1"
-      writeFile f.community / "beta" / "marker", "here"
+      writeFile f.installed / "beta" / "marker", "here"
       s.switch "9.9.2"
       s.switch "9.9.1"
-      check fileExists(f.community / "beta" / "marker")
-      check not dirExists(f.community / ".attic" / "beta")
+      check fileExists(f.installed / "beta" / "marker")
+      check not dirExists(f.installed / ".attic" / "beta")
 
   test "a tracked directory never goes to the attic":
     withTempDir tmp:
       let f = newFixture(tmp)
       let s = f.open
       s.switch "9.9.1"
-      check fileExists(f.community / "vendored" / "v.nim")
-      check not dirExists(f.community / ".attic" / "vendored")
-      check git(f.community, "status", "--porcelain") == ""
+      check fileExists(f.installed / "vendored" / "v.nim")
+      check not dirExists(f.installed / ".attic" / "vendored")
+      check git(f.installed, "status", "--porcelain") == ""
 
   test "cross to a legacy branch and back":
     withTempDir tmp:
@@ -87,7 +89,7 @@ suite "switch":
       check f.nimVersion.contains "9.9.1"
       check not fileExists(f.site / "dist" / ".git")
       check fileExists(f.site / "dist" / "checksums" / "checksums.nimble")
-      check head(f.community) == f.c1
+      check head(f.installed) == f.c1
       check f.status == ""
 
   test "a tag names a release":
@@ -120,12 +122,13 @@ suite "refresh":
                   "9.9.2")
       discard git(f.community, "checkout", "-q", "9.9.1")
       writeFile f.community / "new.txt", "new"
-      let tip = commitAll(f.community, "grow")
+      discard git(f.community, "add", "new.txt")
+      let tip = commitIndex(f.community, "grow")
       s.refresh()
       check git(f.site, "rev-parse", "devel^{commit}") ==
         git(f.upstream, "rev-parse", "9.9.2")
-      check head(f.community) == tip
-      check fileExists(f.community / "new.txt")
+      check head(f.installed) == tip
+      check fileExists(f.installed / "new.txt")
       check f.nimVersion.contains "9.9.1"
 
   test "refresh materializes the binaries":
