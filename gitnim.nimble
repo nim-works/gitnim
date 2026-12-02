@@ -1,18 +1,17 @@
-version = "1.0.0"
+version = "2.0.0"
 author = "disruptek"
 description = "choosenim for choosey nimions"
 license = "MIT"
 
-namedBin = {"gitnim": "git-nim"}.toTable
+namedBin = {"gitnim": "git-nim", "gitnim_admin": "gitnim-admin"}.toTable
 
-when not defined(release):
-  requires "https://github.com/disruptek/balls >= 3.4.0 & < 4.0.0"
+requires "nim >= 2.2.0"
 
 task test, "run unit tests":
-  when defined(windows):
-    exec "balls.cmd --define:debug"
-  else:
-    exec "balls --define:debug"
+  for file in listFiles("tests"):
+    let name = file.extractFilename
+    if name.startsWith("t") and name.endsWith(".nim"):
+      exec "nim c -r --hints:off " & file
 
 task demo, "generate examples":
   exec """demo docs/gitnim.svg "git nim""""
