@@ -251,8 +251,10 @@ Check the release that is checked out:
 
 `.github/workflows/ci.yml` builds both programs and runs the tests on Linux
 with the `version-2-2`, `version-2-4` and `devel` nightlies. It runs for each
-pull request and each push to `master`. After a push to `master`, it publishes
-the API documentation to the `gh-pages` branch, which serves gitnim.com.
+pull request and each push to `master`.
+
+GitHub Pages serves gitnim.com from the root of `master`. It renders
+`README.md` with the theme in `_config.yml`.
 
 `.github/workflows/release.yml` runs each week and on demand. For each channel,
 it runs `release`. If that prints `released`, it runs `verify`, then

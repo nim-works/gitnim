@@ -40,36 +40,3 @@ jobs:
             nim c --run --hints:off "$file"
           done
 
-  docs:
-    needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    permissions:
-      contents: write
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Nim
-        run: |
-          curl -fsSL -o "$RUNNER_TEMP/nim.tar.xz" \
-            "https://github.com/nim-lang/nightlies/releases/download/latest-version-2-4/linux_x64.tar.xz"
-          tar -xJf "$RUNNER_TEMP/nim.tar.xz" -C "$RUNNER_TEMP"
-          echo "$(echo "$RUNNER_TEMP"/nim-*/bin)" >> "$GITHUB_PATH"
-
-      - name: Build docs
-        run: |
-          nim doc --project --hints:off --outdir:htmldocs \
-            '--git.url:https://github.com/${{ github.repository }}' \
-            '--git.commit:${{ github.sha }}' \
-            '--git.devel:master' \
-            gitnim.nim
-          cp htmldocs/theindex.html htmldocs/index.html
-          cp docs/*.svg htmldocs/
-
-      - name: Publish docs
-        uses: peaceiris/actions-gh-pages@v4
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: htmldocs
-          cname: gitnim.com
