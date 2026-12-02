@@ -1,0 +1,730 @@
+## The incremental-build regression: drive `nimony c --report` through a fixed
+## sequence of scenarios and assert which phases actually re-ran.
+
+import std / [syncio, os, osproc, strutils, times, algorithm, sequtils]
+
+import context
+
+# ---- Incremental-build regression test ------------------------------------
+# `nifmake --report` prints a machine-readable summary of which commands
+# actually executed during one nifmake invocation. We drive `bin/nimony c
+# --report` over `tests/incremental/sample.nim` through a sequence of
+# scenarios and assert on the per-phase counts. This catches mtime-tracking
+# regressions (e.g. tools that drift back into "always rewrite" and trigger
+# perpetual rebuilds, or staleness checks that miss real edits) without
+# the brittleness of comparing file timestamps.
+
+type ReportEntry = tuple[cmd: string, count: int]
+
+proc parseNifmakeReports*(output: string): seq[seq[ReportEntry]] =
+  ## Each `nifmake-report …` line in `output` becomes one inner seq. Lines
+  ## without entries (an up-to-date no-op) yield an empty seq plus the
+  ## sentinel `total=0` entry that nifmake always emits.
+  result = @[]
+  for line in output.splitLines:
+    if not line.startsWith("nifmake-report"): continue
+    var entries: seq[ReportEntry] = @[]
+    for part in line.split(' '):
+      if part.len == 0 or part == "nifmake-report": continue
+      let eq = part.find('=')
+      if eq < 0: continue
+      try: entries.add((part[0 ..< eq], parseInt(part[eq+1 .. ^1])))
+      except ValueError: discard
+    result.add entries
+
+proc reportField*(entries: seq[ReportEntry]; cmd: string): int =
+  for e in entries:
+    if e.cmd == cmd: return e.count
+  result = 0
+
+proc filesBySuffix(cache, suffix: string): seq[string] =
+  result = @[]
+  for f in walkDirRec(cache):
+    if f.endsWith(suffix): result.add f
+  sort result
+
+proc mainHexedPerBackend(cache: string): seq[(string, string)] =
+  ## `(backend directory name, content of the main module's .x.nif)` for every
+  ## backend that has built under `cache`. `deps.backendDirName` puts each
+  ## backend's main-specific artifacts into `<tag>/<mainmod>/`, so this is one
+  ## entry per backend that has built here. A plugin's sub-compile caches sit
+  ## in `cache` too and have backend directories of their own: skip them.
+  result = @[]
+  for kind, tagDir in walkDir(cache):
+    if kind != pcDir or isPluginScratchDir(cache, tagDir.lastPathPart): continue
+    for kind2, mainDir in walkDir(tagDir):
+      if kind2 != pcDir: continue
+      for f in walkFiles(mainDir / "*.x.nif"):
+        result.add (tagDir.lastPathPart, readFile(f))
+  sort result
+
+proc incrementalTests*() =
+  ## Drive `bin/nimony c --report` through a fixed sequence of scenarios on
+  ## `tests/incremental/sample.nim` and assert the per-nifmake-invocation
+  ## command counts. Fails the run on the first divergence; restores the
+  ## sample file regardless of outcome.
+  let t0 = epochTime()
+  let src = "tests/incremental/sample.nim"
+  let dep = "tests/incremental/inlinedep.nim"
+  let cache = "nimcache" / "incremental"
+  let nimony = "bin" / "nimony".addFileExt(ExeExt)
+  for f in [src, dep]:
+    if not fileExists(f):
+      quit "incremental: " & f & " missing"
+  if not fileExists(nimony):
+    quit "incremental: " & nimony & " not found; run `hastur build nimony` first"
+  removeDir cache
+
+  # `-r` so every phase also runs the result: a rebuild that nifmake skipped
+  # when it should not have leaves a stale binary behind, and a report count
+  # alone would not notice (see the `inline-dep` phase).
+  let baseCmd = nimony.quoteShell & " c -r --silentMake --report --nimcache:" &
+                cache.quoteShell & " " & src.quoteShell
+  let originalSrc = readFile(src)
+  let originalDep = readFile(dep)
+
+  proc restoreSources() =
+    writeFile(src, originalSrc)
+    writeFile(dep, originalDep)
+
+  var lastOutput = ""
+  proc run(label: string; cmd = baseCmd): seq[seq[ReportEntry]] =
+    let (output, ec) = execCmdEx(cmd)
+    lastOutput = output
+    if ec != 0:
+      stdout.write output
+      restoreSources()
+      quit "incremental: '" & label & "' compile failed"
+    parseNifmakeReports(output)
+
+  var failures: seq[string] = @[]
+  template expect(cond: bool; msg: string) =
+    if not (cond): failures.add msg
+
+  # Phase 1: cold cascade — both nifmake invocations should run real work.
+  block:
+    let r = run("cold")
+    expect r.len == 2, "cold: expected 2 nifmake invocations, got " & $r.len
+    if r.len == 2:
+      expect reportField(r[0], "total") > 0, "cold: frontend ran 0 commands"
+      expect reportField(r[1], "total") > 0, "cold: backend ran 0 commands"
+
+  # Phase 2: no-op rebuild — both reports should show total=0.
+  block:
+    let r = run("noop")
+    if r.len == 2:
+      expect reportField(r[0], "total") == 0,
+             "noop: frontend re-ran " & $reportField(r[0], "total") & " commands"
+      expect reportField(r[1], "total") == 0,
+             "noop: backend re-ran " & $reportField(r[1], "total") & " commands"
+
+  # Phase 3: touch (no content change). Only interface files are written
+  # unchanged-is-untouched (doc/internals/ic.md), so the touched module's own
+  # chain runs once — sem, hexer, emit, codegen, C compiler, link — and its
+  # `.s.idx.nif`/`.c.idx.nif` spare every other module. A second build has
+  # nothing to do: a node that ran is up to date even when its output came
+  # out the same.
+  block:
+    setLastModificationTime(src, getTime())
+    var r = run("touch")
+    if r.len == 2:
+      expect reportField(r[0], "nimsem") == 1,
+             "touch: nimsem ran " & $reportField(r[0], "nimsem") & " times (expected 1)"
+      expect reportField(r[1], "lengc") == 1,
+             "touch: lengc ran " & $reportField(r[1], "lengc") & " times (expected 1)"
+      expect reportField(r[1], "cc") == 1,
+             "touch: cc ran " & $reportField(r[1], "cc") & " times (expected 1)"
+    r = run("touch-settle")
+    if r.len == 2:
+      expect reportField(r[0], "total") == 0 and reportField(r[1], "total") == 0,
+             "touch-settle: re-ran " & $(reportField(r[0], "total") + reportField(r[1], "total")) &
+             " commands (expected 0)"
+
+  # Phase 4: real content edit — full cascade.
+  block:
+    writeFile(src, originalSrc & "\necho \"incremental edited\"\n")
+    let r = run("edit")
+    if r.len == 2:
+      expect reportField(r[0], "nimsem") >= 1,
+             "edit: nimsem did not re-run"
+      expect reportField(r[1], "total") > 0,
+             "edit: backend ran 0 commands"
+    # Undo the edit and let the cache settle on the restored file, so the next
+    # phase's only change is the one it makes itself.
+    writeFile(src, originalSrc)
+    discard run("resettle")
+
+  # Phase 5: edit an imported module's `.inline` proc and nothing else. The
+  # importer's own `.c.nif` still says only "call bump"; the body is spliced
+  # in one stage later, by lengc, out of the callee's `.c.nif`. So the
+  # importer's codegen depends on a file that is not its own input unless
+  # `deps.addInlineSourceInputs` declares it, and without that edge nifmake
+  # leaves the importer's `.c` untouched: a link error when the edit moves a
+  # symbol the splice names, and a silently stale binary when it does not
+  # (nim-lang/nimony#1897). Two `.c` files must be regenerated here — the
+  # callee's, because its body changed, and the importer's, because of the
+  # splice — and the program has to print the new value.
+  block:
+    writeFile(dep, originalDep.replace("x + 1", "x + 1000"))
+    let r = run("inline-dep")
+    if r.len == 2:
+      expect reportField(r[1], "lengc") >= 2,
+             "inline-dep: lengc ran " & $reportField(r[1], "lengc") &
+             " times (expected the callee's and the importer's)"
+    expect lastOutput.contains("1010"),
+           "inline-dep: ran a stale inlined body; expected the program to print 1010"
+
+  restoreSources()
+  discard run("inline-dep-settle")
+
+  # Phase 5b: edit the body of an imported proc that is not `.inline`. No
+  # other module reads it — the importer's code only calls it — so the
+  # callee's `.c.idx.nif` stays as it was and exactly one translation unit is
+  # regenerated and compiled (doc/internals/ic.md).
+  block:
+    writeFile(dep, originalDep.replace("x * 3", "x * 5"))
+    let r = run("body-dep")
+    if r.len == 2:
+      expect reportField(r[0], "nimsem") == 1,
+             "body-dep: nimsem ran " & $reportField(r[0], "nimsem") & " times (expected 1)"
+      expect reportField(r[1], "lengc") == 1,
+             "body-dep: lengc ran " & $reportField(r[1], "lengc") & " times (expected 1)"
+      expect reportField(r[1], "cc") == 1,
+             "body-dep: cc ran " & $reportField(r[1], "cc") & " times (expected 1)"
+    expect lastOutput.contains("35"),
+           "body-dep: ran a stale body; expected the program to print 35"
+
+  restoreSources()
+  discard run("body-dep-settle")
+
+  # Phase 5c: edit the body of an imported generic proc. The importer
+  # instantiates it from that body, so the callee's interface checksum covers
+  # generic bodies — private ones too: the edited `genericBase` is reached only
+  # through the exported `twice`. Without that the importer is not re-semmed
+  # and keeps its stale instance.
+  block:
+    writeFile(dep, originalDep.replace("  400\n", "  4000\n"))
+    let r = run("generic-dep")
+    if r.len == 2:
+      expect reportField(r[0], "nimsem") >= 2,
+             "generic-dep: nimsem ran " & $reportField(r[0], "nimsem") &
+             " times (expected the callee's and the importer's)"
+    expect lastOutput.contains("8000"),
+           "generic-dep: ran a stale generic instance; expected the program to print 8000"
+
+  restoreSources()
+  discard run("generic-dep-settle")
+
+  # Phase 5d: options. nifmake sees files, not flags, so the driver records
+  # the options artifacts were made with (the `(optionkey …)` of each
+  # module's `.s.deps.nif` for the frontend,
+  # `<nimcache>/<backend>/<main>/config.nif` for the backend) and remakes
+  # them when they differ. A define reaches sem, so both stages rerun; `--opt`
+  # only the backend. Repeating a build changes
+  # nothing, and neither does going back to the options it started with
+  # but once.
+  block:
+    proc withOptions(opts: string): string =
+      nimony.quoteShell & " c -r " & opts & " --silentMake --report --nimcache:" &
+        cache.quoteShell & " " & src.quoteShell
+    var r = run("define", withOptions("-d:incrementalProbe"))
+    if r.len == 2:
+      expect reportField(r[0], "nimsem") >= 1, "define: nimsem did not re-run"
+      expect reportField(r[1], "cc") >= 1, "define: the backend did not re-run"
+    r = run("define-settle", withOptions("-d:incrementalProbe"))
+    if r.len == 2:
+      expect reportField(r[0], "total") == 0 and reportField(r[1], "total") == 0,
+             "define-settle: re-ran commands"
+    r = run("opt", withOptions("-d:incrementalProbe --opt:size"))
+    if r.len == 2:
+      expect reportField(r[0], "total") == 0,
+             "opt: the frontend re-ran " & $reportField(r[0], "total") & " commands"
+      expect reportField(r[1], "cc") >= 1, "opt: the C compiler did not re-run"
+    r = run("opt-settle", withOptions("-d:incrementalProbe --opt:size"))
+    if r.len == 2:
+      expect reportField(r[0], "total") == 0 and reportField(r[1], "total") == 0,
+             "opt-settle: re-ran commands"
+    r = run("options-back")
+    if r.len == 2:
+      expect reportField(r[0], "nimsem") >= 1, "options-back: nimsem did not re-run"
+      expect reportField(r[1], "cc") >= 1, "options-back: the backend did not re-run"
+    r = run("options-back-settle")
+    if r.len == 2:
+      expect reportField(r[0], "total") == 0 and reportField(r[1], "total") == 0,
+             "options-back-settle: re-ran commands"
+
+  # The DCE files, on a cache of their own: the edits above keep the backend
+  # from settling. A local shifts every `SymId` after it, and no live file may
+  # move; then `sample` calls `livedep.unusedProc`, and only `livedep`'s may.
+  block:
+    let dceCache = "nimcache" / "incremental-dce"
+    removeDir dceCache
+    let dceCmd = nimony.quoteShell & " c -r --silentMake --report --nimcache:" &
+                 dceCache.quoteShell & " " & src.quoteShell
+    discard run("dce-cold", dceCmd)
+    let edited = originalDep.replace("  x + 1\n", "  let step = 1\n  x + step\n")
+    expect edited != originalDep, "dce-local: the edit no longer applies to " & dep
+    writeFile(dep, edited)
+    var r = run("dce-local", dceCmd)
+    if r.len == 2:
+      # `dceLive` does rerun: its inputs are the `.x.nif`s that carry the
+      # analysis, and the edited module's did change. What must not happen is
+      # that it moves a live file — so only the modules whose `.x.nif` was
+      # remade re-emit: the edited one, and `sample`, whose hexer re-ran
+      # because `bump` is `.inline` and so part of the edited module's
+      # interface.
+      expect reportField(r[1], "dceEmit") <= 2,
+             "dce-local: dceEmit ran " & $reportField(r[1], "dceEmit") & " times (expected at most 2)"
+    r = run("dce-local-settle", dceCmd)
+    if r.len == 2:
+      expect reportField(r[1], "dceEmit") == 0,
+             "dce-local-settle: dceEmit ran " & $reportField(r[1], "dceEmit") & " times (expected 0)"
+
+    let liveFiles = filesBySuffix(dceCache, ".live.nif")
+    # every module's `dceEmit` output: the stdlib's `.x.nif` are in the
+    # stdlib cache, but each module of the program gets its `.c.nif` here
+    let modules = filesBySuffix(dceCache, ".c.nif").len
+    expect liveFiles.len == modules,
+           "live-edit: " & $liveFiles.len & " live files for " & $modules & " modules"
+    let before = liveFiles.mapIt(readFile(it))
+    writeFile(src, originalSrc & "\necho unusedProc(10)\n")
+    r = run("live-edit", dceCmd)
+    expect lastOutput.splitLines.anyIt(it.strip == "20"),
+           "live-edit: the program did not print '20'"
+    var moved = 0
+    for i, f in liveFiles:
+      let now = readFile(f)
+      if now != before[i]:
+        inc moved
+        expect "unusedProc" in now and "unusedProc" notin before[i],
+               "live-edit: " & f & " moved without `unusedProc` becoming live"
+    expect moved == 1, "live-edit: " & $moved & " live files moved, expected 1"
+    if r.len == 2:
+      let emits = reportField(r[1], "dceEmit")
+      let most = moved + reportField(r[1], "hexer")
+      expect emits in 1 .. most,
+             "live-edit: dceEmit ran " & $emits & " times, expected 1 .. " & $most
+
+  restoreSources()
+
+  # Phase 6: switch backends without touching a source file. `nimony c` and
+  # `nimony n` do not produce the same artifacts from the same input — hexer
+  # alone runs with or without `--native`, which changes the main module's
+  # `.x.nif` — and nifmake reruns a node only when its input or output files
+  # changed, never when a tool's flags did. So sharing one directory would not
+  # make the second backend overwrite the first: it would make it reuse the
+  # first one's artifacts, silently, for as long as the sources hold still.
+  # `deps.backendDirName` keeps the two populations apart; assert that both
+  # exist afterwards, that they disagree, and that the C build the native one
+  # ran on top of came through untouched.
+  var phases = 10  # cold, noop, touch, edit, inline-dep, body-dep, generic-dep, options, dce-local, live-edit
+  let arkham = "bin" / "arkham".addFileExt(ExeExt)
+  let nifasm = "bin" / "nifasm".addFileExt(ExeExt)
+  if fileExists(arkham) and fileExists(nifasm):
+    inc phases
+    block:
+      let before = mainHexedPerBackend(cache)
+      expect before.len == 1,
+             "backend-switch: expected 1 backend directory before, got " & $before.len
+      let nativeCmd = nimony.quoteShell & " n -r --silentMake --report --nimcache:" &
+                      cache.quoteShell & " " & src.quoteShell
+      let (nativeOut, nativeEc) = execCmdEx(nativeCmd)
+      if nativeEc != 0:
+        stdout.write nativeOut
+        restoreSources()
+        quit "incremental: 'backend-switch' native compile failed"
+      let after = mainHexedPerBackend(cache)
+      expect after.len == 2,
+             "backend-switch: expected a directory per backend, got " & $after.len &
+             " (" & after.mapIt(it[0]).join(", ") & ")"
+      if after.len == 2 and before.len == 1:
+        expect after[0][1] != after[1][1],
+               "backend-switch: both backends stored the same main .x.nif"
+        let cBefore = after.filterIt(it[0] == before[0][0])
+        expect cBefore.len == 1 and cBefore[0][1] == before[0][1],
+               "backend-switch: the native build rewrote the C backend's main .x.nif"
+
+  # Phases 7-11: files read at compile time that no source file mentions —
+  # what a `.plugin` reports through `plugins.dependsOn` and what `slurp`
+  # folds (nim-lang/nimony#1378). Nothing in the module's own inputs changes
+  # when such a file is edited, so without the `(dependency …)` bookkeeping
+  # the `.s.nif` looks current forever and the program keeps printing the old
+  # contents. Driven from a fixture of its own so the plugin build node does
+  # not perturb the counts asserted above.
+  let depSrc = "tests/incremental/plugindep.nim"
+  let pluginData = "tests/incremental/plugindata.txt"
+  let slurpData = "tests/incremental/slurpdata.txt"
+  let depCache = "nimcache" / "incremental-deps"
+  if fileExists(depSrc) and fileExists(pluginData) and fileExists(slurpData):
+    phases += 5
+    let originalPluginData = readFile(pluginData)
+    let originalSlurpData = readFile(slurpData)
+    removeDir depCache
+    let depCmd = nimony.quoteShell & " c -r --silentMake --report --nimcache:" &
+                 depCache.quoteShell & " " & depSrc.quoteShell
+
+    var depOutput = ""
+    proc runDep(label: string): seq[seq[ReportEntry]] =
+      let (output, ec) = execCmdEx(depCmd)
+      depOutput = output
+      if ec != 0:
+        stdout.write output
+        writeFile(pluginData, originalPluginData)
+        writeFile(slurpData, originalSlurpData)
+        restoreSources()
+        quit "incremental: '" & label & "' compile failed"
+      parseNifmakeReports(output)
+
+    # Phase 7: cold build establishes the baseline and records both files.
+    block:
+      discard runDep("dep-cold")
+      expect depOutput.contains("plugin-one"),
+             "dep-cold: plugin did not read its data file"
+      expect depOutput.contains("slurp-one"),
+             "dep-cold: slurp did not read its data file"
+
+    # Phase 8: nothing changed — the extra inputs must not make the node
+    # perpetually stale.
+    block:
+      let r = runDep("dep-noop")
+      if r.len == 2:
+        expect reportField(r[0], "total") == 0,
+               "dep-noop: frontend re-ran " & $reportField(r[0], "total") & " commands"
+        expect reportField(r[1], "total") == 0,
+               "dep-noop: backend re-ran " & $reportField(r[1], "total") & " commands"
+
+    # Phase 9: edit the file the plugin reads. Two caches have to give way —
+    # nifmake's (the module is re-semmed at all) and `runPlugin`'s memo of the
+    # plugin output, which is keyed on the input tree and so did not change.
+    block:
+      writeFile(pluginData, "plugin-two")
+      let r = runDep("dep-plugin-edit")
+      if r.len == 2:
+        expect reportField(r[0], "nimsem") >= 1,
+               "dep-plugin-edit: nimsem did not re-run"
+      expect depOutput.contains("plugin-two"),
+             "dep-plugin-edit: ran a stale plugin expansion; expected 'plugin-two'"
+
+    # Phase 10: same for the file `slurp` folded.
+    block:
+      writeFile(slurpData, "slurp-two")
+      let r = runDep("dep-slurp-edit")
+      if r.len == 2:
+        expect reportField(r[0], "nimsem") >= 1,
+               "dep-slurp-edit: nimsem did not re-run"
+      expect depOutput.contains("slurp-two"),
+             "dep-slurp-edit: folded a stale slurp; expected 'slurp-two'"
+
+    # Phase 11: DELETE the plugin's data file. It cannot be listed as a
+    # nifmake input any more, so the re-sem is forced by dropping the output
+    # instead — and that must happen exactly once. A run that keeps forcing it
+    # is the failure mode this phase exists to catch: the re-sem no longer
+    # records the file, so the build after it has to be a clean no-op.
+    block:
+      removeFile(pluginData)
+      discard runDep("dep-delete")
+      expect depOutput.contains("plugin-data-missing"),
+             "dep-delete: kept a stale plugin expansion after the data file vanished"
+      let r = runDep("dep-delete-settle")
+      if r.len == 2:
+        expect reportField(r[0], "total") == 0,
+               "dep-delete-settle: frontend re-ran " & $reportField(r[0], "total") &
+               " commands; a missing dependency must force ONE rebuild, not a loop"
+    writeFile(pluginData, originalPluginData)
+    writeFile(slurpData, originalSlurpData)
+
+  # Phase 12: compile-time evaluation from a cold nimcache. Its program links
+  # against `std/writenif`, which once was no node of the program's graph and
+  # had to be brought up to date beside it: one left behind by an older
+  # stdlib failed every evaluation ("cannot evaluate expression at compile
+  # time") until the nimcache was wiped. The program now imports it, so it is
+  # rebuilt when stale like every other module; a second evaluation with an
+  # edited bound must not be answered from the first one's memo.
+  let evalSrc = "tests/incremental/evaldep.nim"
+  let evalCache = "nimcache" / "incremental-eval"
+  if fileExists(evalSrc):
+    inc phases
+    let originalEval = readFile(evalSrc)
+    removeDir evalCache
+    let evalCmd = nimony.quoteShell & " c -r --silentMake --nimcache:" &
+                  evalCache.quoteShell & " " & evalSrc.quoteShell
+    var evalOutput = ""
+    proc runEval(label: string): bool =
+      let (output, ec) = execCmdEx(evalCmd)
+      evalOutput = output
+      result = ec == 0
+      if not result:
+        failures.add label & ": compile failed: " & output.strip.splitLines[^1]
+    block:
+      if runEval("eval-cold"):
+        expect evalOutput.contains("head-0123"), "eval-cold: expected 'head-0123'"
+        writeFile(evalSrc, originalEval.replace("0 ..< 4", "0 ..< 5"))
+        if runEval("eval-edited"):
+          expect evalOutput.contains("head-01234"),
+                 "eval-edited: expected 'head-01234'"
+    writeFile(evalSrc, originalEval)
+
+  # Phase 13: `isMainModule` is folded by sem, so a module's `.s.nif` depends
+  # on whether it was the main module, and `--isMain` is no file nifmake can
+  # see. Building a library as a program and then a program importing it in
+  # the same nimcache ran the library's `when isMainModule` section in the
+  # importer (nim-lang/nimony#2830). Each switch of role must re-sem it once.
+  let mainLib = "tests/incremental/mainlib.nim"
+  let mainUser = "tests/incremental/mainuser.nim"
+  let mainCache = "nimcache" / "incremental-main"
+  if fileExists(mainLib) and fileExists(mainUser):
+    inc phases
+    removeDir mainCache
+    var mainOutput = ""
+    proc runMain(label, file: string): seq[seq[ReportEntry]] =
+      let (output, ec) = execCmdEx(nimony.quoteShell &
+        " c -r --silentMake --report --nimcache:" & mainCache.quoteShell & " " &
+        file.quoteShell)
+      mainOutput = output
+      result = @[]
+      if ec != 0:
+        failures.add label & ": compile failed: " & output.strip.splitLines[^1]
+      else:
+        result = parseNifmakeReports(output)
+    block:
+      discard runMain("main-lib", mainLib)
+      expect mainOutput.contains("mainlib-as-main"),
+             "main-lib: the library's `when isMainModule` section did not run"
+      discard runMain("main-user", mainUser)
+      expect mainOutput.contains("mainuser 42"), "main-user: expected 'mainuser 42'"
+      expect not mainOutput.contains("mainlib-as-main"),
+             "main-user: the library's `when isMainModule` section leaked into its importer"
+      discard runMain("main-lib-again", mainLib)
+      expect mainOutput.contains("mainlib-as-main"),
+             "main-lib-again: the library was not re-semmed as the main module"
+      discard runMain("main-user-again", mainUser)
+      expect not mainOutput.contains("mainlib-as-main"),
+             "main-user-again: the library's `when isMainModule` section leaked into its importer"
+      let r = runMain("main-user-settle", mainUser)
+      if r.len == 2:
+        expect reportField(r[0], "total") == 0,
+               "main-user-settle: frontend re-ran " & $reportField(r[0], "total") &
+               " commands; a role switch must force ONE re-sem, not a loop"
+
+  # Phase 14: a declaration reached through a re-export. `reexportuser`
+  # imports only `reexportfacade`, which re-exports `reexportdep`, so the
+  # user's nimsem node depends on the facade's `.s.idx.nif` alone. The
+  # facade's interface therefore has to cover what it re-exports: swapping
+  # two defaulted parameters of `connect` used to leave the user's call with
+  # the defaults in the old order, and the C compiler rejected it. A body-only
+  # edit of `connect` must still re-sem nothing but `reexportdep`.
+  let reDep = "tests/incremental/reexportdep.nim"
+  let reUser = "tests/incremental/reexportuser.nim"
+  let reCache = "nimcache" / "incremental-reexport"
+  if fileExists(reDep) and fileExists(reUser):
+    inc phases
+    let originalReDep = readFile(reDep)
+    removeDir reCache
+    var reOutput = ""
+    proc runRe(label: string): seq[seq[ReportEntry]] =
+      let (output, ec) = execCmdEx(nimony.quoteShell &
+        " c -r --silentMake --report --nimcache:" & reCache.quoteShell & " " &
+        reUser.quoteShell)
+      reOutput = output
+      result = @[]
+      if ec != 0:
+        failures.add label & ": compile failed: " & output.strip.splitLines[^1]
+      else:
+        result = parseNifmakeReports(output)
+    block:
+      discard runRe("reexport-cold")
+      expect reOutput.contains("reexport 8"), "reexport-cold: expected 'reexport 8'"
+      let swapped = originalReDep.replace("options = initOptions(); dl = 0",
+                                          "dl = 0; options = initOptions()")
+      expect swapped != originalReDep, "reexport-swap: the edit no longer applies to " & reDep
+      writeFile(reDep, swapped)
+      var r = runRe("reexport-swap")
+      expect reOutput.contains("reexport 8"),
+             "reexport-swap: expected 'reexport 8' after reordering the defaulted parameters"
+      if r.len == 2:
+        expect reportField(r[0], "nimsem") == 3,
+               "reexport-swap: nimsem ran " & $reportField(r[0], "nimsem") &
+               " times (expected the dep's, the facade's and the user's)"
+      let body = swapped.replace("url.len + options.n + dl", "url.len + options.n + dl + 1")
+      expect body != swapped, "reexport-body: the edit no longer applies to " & reDep
+      writeFile(reDep, body)
+      r = runRe("reexport-body")
+      expect reOutput.contains("reexport 9"), "reexport-body: expected 'reexport 9'"
+      if r.len == 2:
+        expect reportField(r[0], "nimsem") == 1,
+               "reexport-body: nimsem ran " & $reportField(r[0], "nimsem") &
+               " times (expected 1: a body-only edit is no interface change)"
+    writeFile(reDep, originalReDep)
+
+  # Phase 15: options of a module that the build in between did not import.
+  # `optionuser` is built with a define, then `optionother`, which does not
+  # import `optiondep`, without it, then `optionuser` again without it. The
+  # options are recorded per module, so the third build must re-sem the two
+  # modules last semmed with the define, and only those: the modules
+  # `optionother` shares with it were semmed with the right options already.
+  let optDep = "tests/incremental/optiondep.nim"
+  let optUser = "tests/incremental/optionuser.nim"
+  let optOther = "tests/incremental/optionother.nim"
+  let optCache = "nimcache" / "incremental-options"
+  if fileExists(optDep) and fileExists(optUser) and fileExists(optOther):
+    inc phases
+    removeDir optCache
+    var optOutput = ""
+    proc runOpt(label, opts, file: string): seq[seq[ReportEntry]] =
+      let (output, ec) = execCmdEx(nimony.quoteShell & " c -r " & opts &
+        " --silentMake --report --nimcache:" & optCache.quoteShell & " " &
+        file.quoteShell)
+      optOutput = output
+      result = @[]
+      if ec != 0:
+        failures.add label & ": compile failed: " & output.strip.splitLines[^1]
+      else:
+        result = parseNifmakeReports(output)
+    block:
+      discard runOpt("options-with", "-d:incrementalStale", optUser)
+      expect optOutput.contains("optionuser probe-on"),
+             "options-with: expected 'optionuser probe-on'"
+      discard runOpt("options-other", "", optOther)
+      expect optOutput.contains("optionother"), "options-other: expected 'optionother'"
+      var r = runOpt("options-without", "", optUser)
+      expect optOutput.contains("optionuser probe-off"),
+             "options-without: ran a module semmed with a define the build did not pass; " &
+             "expected 'optionuser probe-off'"
+      if r.len == 2:
+        expect reportField(r[0], "nimsem") == 2,
+               "options-without: nimsem ran " & $reportField(r[0], "nimsem") &
+               " times (expected 2: optiondep's and optionuser's)"
+      r = runOpt("options-without-settle", "", optUser)
+      if r.len == 2:
+        expect reportField(r[0], "total") == 0 and reportField(r[1], "total") == 0,
+               "options-without-settle: re-ran " &
+               $(reportField(r[0], "total") + reportField(r[1], "total")) & " commands"
+
+    # Phase 16: the driver forces a re-sem without touching the outputs. It
+    # runs outside the stdlib cache's lock, while other builds' nimsems write
+    # and read there: a `.s.nif` it removed failed their importers with
+    # "cannot open" (boot stage 1, five builds sharing one stdlib cache).
+    # (a) A module recorded with other options is re-semmed through an input
+    # written now, its stamp. (b) A module with a `.s.nif` and no
+    # `.s.deps.nif` (a nimsem killed between the two) is re-semmed by nifmake,
+    # which finds an output missing: the backend reads every module's record.
+    inc phases
+    var depSemmed = ""
+    for f in walkFiles(optCache / "*.s.nif"):
+      if readFile(f).contains("probe-off"): depSemmed = f
+    expect depSemmed.len > 0, "resem: no `.s.nif` of optiondep in " & optCache
+    if depSemmed.len > 0:
+      var r = runOpt("resem-stamp", "-d:incrementalStale", optUser)
+      expect optOutput.contains("optionuser probe-on"),
+             "resem-stamp: expected 'optionuser probe-on'"
+      expect fileExists(depSemmed & ".resem"),
+             "resem-stamp: no re-sem stamp " & depSemmed & ".resem"
+      let depRecord = depSemmed.changeFileExt("").changeFileExt(".s.deps.nif")
+      expect fileExists(depRecord), "unrecorded: no " & depRecord
+      if fileExists(depRecord): removeFile depRecord
+      r = runOpt("unrecorded", "-d:incrementalStale", optUser)
+      expect optOutput.contains("optionuser probe-on"),
+             "unrecorded: expected 'optionuser probe-on'"
+      expect fileExists(depRecord), "unrecorded: " & depRecord & " was not written again"
+      if r.len == 2:
+        expect reportField(r[0], "nimsem") == 1,
+               "unrecorded: nimsem ran " & $reportField(r[0], "nimsem") & " times (expected 1)"
+
+  # Phase 17: compile-time evaluation in two modules of one build at once.
+  # Each evaluation builds a program, while the build goes on around it; both
+  # programs import `evalpairdep`. In the build's own nimcache the two
+  # program builds hexed it into the same `.x.nif` at the same time (on
+  # Windows the second cannot replace the file the first has open), so each
+  # evaluating module's programs are built in a nimcache of its own,
+  # `<module>.eval`, and the build's backend directory holds no program.
+  let pairSrc = "tests/incremental/evalpair.nim"
+  let pairCache = "nimcache" / "incremental-evalpair"
+  if fileExists(pairSrc):
+    inc phases
+    removeDir pairCache
+    let (output, ec) = execCmdEx(nimony.quoteShell & " c -r --silentMake --nimcache:" &
+      pairCache.quoteShell & " " & pairSrc.quoteShell)
+    if ec != 0:
+      failures.add "eval-pair: compile failed: " & output.strip.splitLines[^1]
+    else:
+      expect output.contains("evalpair 42 42"), "eval-pair: expected 'evalpair 42 42'"
+      var evalDirs = 0
+      for kind, d in walkDir(pairCache):
+        if kind == pcDir and d.endsWith(".eval"):
+          inc evalDirs
+          expect filesBySuffix(d, ".x.nif").anyIt(readFile(it).contains("twice")),
+                 "eval-pair: " & d & " has no `.x.nif` of evalpairdep"
+      expect evalDirs == 2, "eval-pair: " & $evalDirs & " `.eval` nimcaches (expected 2)"
+      var mainDirs: seq[string] = @[]
+      for kind, d in walkDir(pairCache / "c"):
+        if kind == pcDir: mainDirs.add d.lastPathPart
+      expect mainDirs.len == 1,
+             "eval-pair: backend directories " & $mainDirs & " (expected the main module's alone)"
+
+  # Phase 18: builds started from different directories share a stdlib
+  # cache, so nothing stored in it may depend on the directory of the build
+  # that wrote it. `--stdcache` gives each step a stdlib cache of its own.
+  # * A rebuilt nimsem reruns the stdlib's sem nodes but not its parse nodes,
+  #   so the second build sems `system.nim` from the `.p.nif` the first one
+  #   wrote: a path in it relative to the first build's directory sent
+  #   `include "system/basic_types"` to a file that does not exist. Making the
+  #   sem outputs older than everything else is what a rebuilt nimsem does
+  #   to them.
+  # * The C file of a stdlib `.compile` (mimalloc's, with `-d:useMimalloc`) is
+  #   compiled by a build that did not sem the module.
+  # * A module of `src/` outside `src/lib/` (the parser `std/macros` imports)
+  #   has the same name in a build started inside `src/`: under another one,
+  #   `std/macros` was re-semmed to import it, and a later build from
+  #   elsewhere could not compile a macro.
+  let cwdRoot = absolutePath("nimcache" / "incremental-cwd")
+  let cwdStd = cwdRoot / "stdcache"
+  let cwdDirs = [cwdRoot / "a", cwdRoot / "b" / "sub" / "dir"]
+  block:
+    inc phases
+    removeDir cwdRoot
+    for d in cwdDirs:
+      createDir d
+      writeFile d / "cwdmain.nim",
+        "import std/[syncio, assertions]\nassert 1 + 1 == 2\necho \"cwd ok\"\n"
+    writeFile cwdRoot / "cwdmacros.nim", "import std/[syncio, macros]\necho \"cwd ok\"\n"
+    proc runCwd(label, dir: string; opts = ""; suffix = "";
+                main = "cwdmain.nim"): bool =
+      let (output, ec) = execCmdEx(absolutePath(nimony).quoteShell & " c -r " & opts &
+        " --silentMake --stdcache:" & quoteShell(cwdStd & suffix) & " --nimcache:" &
+        quoteShell(cwdRoot / "cache" & suffix & "-" & dir.lastPathPart) & " " &
+        main.quoteShell, workingDir = dir)
+      result = ec == 0 and output.contains("cwd ok")
+      if not result:
+        # the first line is the tool that failed, the last one only nifmake
+        failures.add label & ": " & (if ec != 0: "compile failed: " else: "expected 'cwd ok': ") &
+                     output.strip.splitLines[0]
+    proc semmed(suffix: string): seq[string] =
+      result = @[]
+      for f in walkFiles(cwdStd & suffix / "*.s.nif"): result.add f.lastPathPart
+      sort result
+    if runCwd("cwd-first", cwdDirs[0]):
+      let old = fromUnix(1_000_000_000)
+      var n = 0
+      for pattern in ["*.s.nif", "*.s.idx.nif"]:  # a sem node's outputs
+        for f in walkFiles(cwdStd / pattern):
+          setLastModificationTime(f, old)
+          inc n
+      expect n > 0, "cwd-first: no `.s.nif` in " & cwdStd
+      discard runCwd("cwd-second", cwdDirs[1])
+    if runCwd("cwd-compile-sem", cwdDirs[1], "-d:useMimalloc", "-mi"):
+      discard runCwd("cwd-compile-other", cwdDirs[0], "-d:useMimalloc", "-mi")
+    let macrosMain = cwdRoot / "cwdmacros.nim"
+    if runCwd("cwd-src-outside", cwdDirs[0], "", "-src", macrosMain):
+      let before = semmed("-src")
+      if runCwd("cwd-src-inside", absolutePath("src" / "nifler2"), "", "-src", macrosMain):
+        let added = semmed("-src").filterIt(it notin before)
+        expect added.len == 0,
+               "cwd-src-inside: the stdlib's modules got other names: " & added.join(" ")
+
+  let dt = epochTime() - t0
+  if failures.len > 0:
+    for f in failures: stderr.writeLine "incremental: " & f
+    quit "FAILURE: " & $failures.len & " incremental phase(s) failed."
+  echo "incremental: ", phases, " / ", phases, " phases successful in ",
+       formatFloat(dt, ffDecimal, precision=2), "s."
+  echo "SUCCESS."

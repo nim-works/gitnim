@@ -1,0 +1,443 @@
+#       Nimony
+# (c) Copyright 2024 Andreas Rumpf
+#
+# See the file "license.txt", included in this
+# distribution, for details about the copyright.
+
+## Read the configuration from the `.cfg.nif` file.
+
+import std / [os, sets, strutils]
+when defined(nimony):
+  import std / syncio
+
+import ".." / lib / platform
+
+include ".." / lib / nifprelude
+# only `parse` — a full import would re-export nifcore and shadow the global
+# `pool` / `createTokenBuf` the shim provides.
+from ".." / lib / nifcoreparse import parse
+
+when defined(nimony):
+  # `system.hostCPU`/`hostOS` are compile-time magics that Nimony doesn't
+  # expose; derive the string values from `when defined(...)` branches.
+  const
+    hostCPU =
+      when defined(amd64): "amd64"
+      elif defined(i386): "i386"
+      elif defined(arm64): "arm64"
+      elif defined(arm): "arm"
+      elif defined(riscv64): "riscv64"
+      elif defined(powerpc64le): "powerpc64el"
+      elif defined(powerpc64): "powerpc64"
+      elif defined(powerpc): "powerpc"
+      elif defined(mips64): "mips64"
+      elif defined(mips): "mips"
+      elif defined(sparc64): "sparc64"
+      elif defined(sparc): "sparc"
+      elif defined(wasm32): "wasm32"
+      else: "amd64"
+    hostOS =
+      when defined(windows): "windows"
+      elif defined(macosx): "macosx"
+      elif defined(android): "android"
+      elif defined(linux): "linux"
+      elif defined(freebsd): "freebsd"
+      elif defined(netbsd): "netbsd"
+      elif defined(openbsd): "openbsd"
+      elif defined(dragonfly): "dragonfly"
+      elif defined(illumos): "illumos"
+      elif defined(solaris): "solaris"
+      elif defined(haiku): "haiku"
+      elif defined(ios): "ios"
+      else: "linux"
+
+const
+  HostPlatform* = "[" & hostOS & "; " & hostCPU & "]"
+
+const
+  DefaultMM* = "atomicarc"
+    ## `--mm:atomicArc`: the default strategy. Reference counting with atomic
+    ## increments/decrements, so a `ref` may be shared between threads.
+  MmPlaceholder* = "$MM"
+    ## What `system.nim` writes instead of naming a strategy: `include "$MM"`.
+    ## Expanded by `expandMM` to the module `--mm` selected. A new strategy is
+    ## then a new file -- under `MmDir` for the ones that ship with the stdlib,
+    ## anywhere for a runtime of the user's own -- and nothing else: no `when`
+    ## chain in `system.nim` that every strategy has to be added to.
+  MmDir* = "system/"
+    ## Where the strategy modules that ship with the stdlib live, relative to
+    ## `system.nim`. A `--mm` given as a path does not go through here.
+
+proc isStrategyName*(val: string): bool =
+  ## Tells the two kinds of `--mm:` value apart. A bare name (`--mm:atomicArc`)
+  ## selects a strategy that ships with the stdlib, a file under `MmDir`.
+  ## Anything else is the path of a runtime of the user's own (`--mm:rt/mygc`,
+  ## `--mm:$RT/gc`, `--mm:/opt/rt/gc.nim`) and is used as written.
+  result = val.len > 0
+  for ch in val:
+    if ch notin {'a'..'z', 'A'..'Z', '0'..'9', '_'}: return false
+
+proc toMM*(val: string): string =
+  ## What `NifConfig.mm` stores for a `--mm:` value. A strategy name is
+  ## `normalize`d, because it becomes a filename under `MmDir` and filenames
+  ## stay all-lowercase while the option is spelled in camelCase
+  ## (`--mm:atomicArc` -> `system/atomicarc`). A path is kept verbatim: there
+  ## the spelling is the user's file's own, and on a case-sensitive filesystem
+  ## it is the only one that opens.
+  result = if isStrategyName(val): normalize(val) else: val
+
+type
+  TrackMode* = enum
+    TrackNone, TrackUsages, TrackDef
+  TrackPosition* = object
+    mode*: TrackMode
+    line*, col*: int32
+    filename*: string
+
+  AppType* = enum
+    appConsole = "console"   # executable with console
+    appGui = "gui"           # executable with GUI (no console on Windows)
+    appLib = "lib"           # dynamic library (dll/so/dylib)
+    appStaticLib = "staticlib" # static library (.a/.lib)
+
+  Backend* = enum
+    backendC = "c"
+    backendLLVM = "llvm"
+    backendNative = "native"  # C-free: Leng -> arkham -> nifasm (static, libc-free)
+    backendWasm = "wasm"      # C-free: Leng -> `jorogumo w` (whole-program .wasm, no linker)
+    backendJs = "js"          # C-free: Leng -> `jorogumo j` (whole-program .js, no linker)
+
+  OptLevel* = enum
+    optDebug   # default: -O1 (debug-friendly but avoids dumb codegen)
+    optNone    # --opt:none: -O0
+    optSize    # --opt:size: -Os
+    optSpeed   # --opt:speed: -O3
+
+  NifConfig* = object
+    defines*: seq[string]
+    mm*: string  ## `--mm:NAME` or `--mm:PATH`: the memory management strategy,
+                 ## as `toMM` stores it -- a `normalize`d name for one of the
+                 ## strategies under `MmDir`, or the path of a runtime of the
+                 ## user's own, verbatim. `expandMM` turns it into the module
+                 ## `system.nim` includes.
+    cycles*: bool  ## `--cycles`: the runtime collects cycles. The driver finds
+                   ## `{.enableTrace.}` in it (`deps.processDep`) and passes
+                   ## this on to nimsem and hexer, which then lift `=trace`.
+    paths*, nimblePaths*: seq[string]
+    baseDir*: string # base directory for the configuration system
+    nifcachePath*: string
+    stdcachePath*: string ## where the stdlib's frontend artifacts and shared
+                          ## `.x.nif` live, shared by every build with the same
+                          ## frontend key (`deps.stdCacheDir`); empty = in
+                          ## `nifcachePath` like any other module
+    bits*: int
+    bitsExplicit*: bool  ## `--bits:N` (or an `intbits` config row) was given, so
+                         ## `--cpu` must not overwrite it. Without this the two
+                         ## flags would resolve by order, and `--bits:32 --cpu:arm32`
+                         ## and `--cpu:arm32 --bits:32` would not mean the same thing.
+    compat*: bool
+    targetCPU*: TSystemCPU
+    targetOS*: TSystemOS
+    toTrack*: TrackPosition
+    cc*: string
+    linker*: string
+    depFile*: string ## `--depfile:FILE`: where the driver writes the source
+                     ## files of the program as `(stmts (dependency …))`
+    layoutFile*: string  # `--layout:FILE` — the board, for a bare-metal target:
+                         # its memory regions, stack slots and heap. Forwarded to
+                         # arkham verbatim; empty on a hosted target, which has an
+                         # OS to ask for memory instead of a file that says what
+                         # the part has.
+    ccKey*: string
+    appType*: AppType
+    backend*: Backend
+    jsBrowser*: bool  # `--browser`: the JS backend emits for a browser host
+                      # (no Node `fs`/`process`; output buffers, exports on
+                      # globalThis.NIF). Forwarded to jorogumo as --target:browser.
+    optLevel*: OptLevel
+    noValidate*: bool # skip running the validator on plugin sources
+    verbose*: bool    # --verbose: dump Final IR on contract/init failures
+    keepSemTree*: bool # --keepsemtree: also write `<mod>.sem.nif`, the tree
+                      # before the Final IR lowering (for the sem validator)
+    outFile*: string  # filename portion set by `--out:PATH` / `-o:PATH`
+                      # (empty = derive from module basename).
+    outDir*: string   # directory portion set by `--out:DIR/NAME` (its
+                      # dir half) and/or `--outdir:DIR`. Empty = cwd.
+    optionKey*: string   # nimsem's `--optionkey:`: the digest of the options
+                         # the driver builds with (`deps.optionKey`), recorded
+                         # in each `.s.deps.nif` nimsem writes
+    checkFlags*: string  # active check modes as a `genFlags` string (e.g. "br"),
+                         # forwarded to `hexer c` so nifcgen injects only the
+                         # requested runtime checks (empty = none).
+    parallelBuild*: int  # --parallelBuild:N: at most N processes at once per
+                         # nifmake run; 0 = one per core. Not an option of the
+                         # generated files, so no part of the cache memos
+                         # (`deps.addFrontendKey`).
+    inlineFrames*: bool  # --inlineframes:on: record which template an expansion
+                         # came from, so a debug backend can emit DWARF inlined
+                         # frames for it (#1987). Off by default: it costs work
+                         # in every template expansion and only a debug build
+                         # reads it.
+
+proc executableName*(config: NifConfig; name: string; native: bool): string =
+  ## The file the backend writes for an executable. nifasm's PE writer always
+  ## uses `.exe` (`writeExe` calls `changeFileExt("exe")`), even when `--out`
+  ## already has another extension; the other backends keep the path they are
+  ## given. `native` names the backend actually used, which can differ from
+  ## `config.backend` in a CTFE sub-build.
+  if native and config.targetOS == osWindows:
+    name.changeFileExt("exe")
+  else:
+    name.addFileExt(ExeExt)
+
+proc targetDriverFlags*(config: NifConfig): seq[string] =
+  # On SunOS-drived platforms on x86, compilers default to 32-bit output on
+  # 64-bit systems. This function adds the necessary compiler flags for this
+  # (and potentially other) platforms in the future.
+  result = @[]
+  if config.targetOS in {osSolaris, osIllumos} and config.targetCPU == cpuAmd64:
+    result.add "-m64"
+
+proc defineKey*(d: string): string =
+  ## The name half of a `-d:` entry: `maxMem` for both `maxMem` and `maxMem=10`.
+  var i = 0
+  while i < d.len and d[i] != '=': inc i
+  result = d.substr(0, i-1)
+
+proc addDefine*(config: var NifConfig; symbol: string) =
+  ## `-d:key` or `-d:key=value`. `--define:key:value` is accepted too: the
+  ## option parser has already eaten the first `:` as the option's own
+  ## separator, so what arrives here is `key:value`. A later definition of a key
+  ## replaces the earlier one, as in Nim.
+  var symbol = symbol
+  # `contains(string, char)` is not in the Nimony stdlib, so use `find`
+  if symbol.find('=') < 0:
+    let colon = symbol.find(':')
+    if colon >= 0: symbol[colon] = '='
+  let key = defineKey(symbol)
+  for i in 0 ..< config.defines.len:
+    if defineKey(config.defines[i]) == key:
+      config.defines[i] = symbol
+      return
+  config.defines.add symbol
+
+proc defineValue*(config: NifConfig; key: string; value: var string): bool =
+  ## True when `-d:key` was given, with `value` set to the text after the `=`
+  ## (the empty string for a bare `-d:key`). This is what `{.intdefine.}` and
+  ## its siblings read.
+  for d in config.defines:
+    var i = 0
+    while i < d.len and d[i] != '=': inc i
+    if d.substr(0, i-1) == key:
+      value = (if i < d.len: d.substr(i+1) else: "")
+      return true
+  return false
+
+proc initNifConfig*(baseDir: sink string): NifConfig =
+  result = NifConfig(
+    baseDir: baseDir,
+    nifcachePath: "nimcache",
+    defines: @["nimony"],
+    mm: DefaultMM,
+    bits: sizeof(int)*8,
+    targetCPU: platform.nameToCPU(hostCPU),
+    targetOS: platform.nameToOS(hostOS),
+    # FreeBSD's base system ships clang as its only C compiler; elsewhere
+    # `gcc` is either GCC or (macOS) a clang alias.
+    cc: (when defined(freebsd): "clang" else: "gcc"),
+    linker: "",
+    appType: appConsole, # console is the default
+    checkFlags: "br"     # = genFlags(DefaultSettings) (BoundCheck + RangeCheck);
+                         # the normal compile path overrides from `--boundchecks` etc.
+  )
+
+proc setTargetCPU*(config: var NifConfig; symbol: string): bool =
+  ## The CPU also decides how wide `int` is. It is not a separate question — a
+  ## target whose `int` is not its word is a target nobody asked for — so naming
+  ## the CPU answers it, and `--bits` stays for the rare case of contradicting
+  ## the table on purpose. Before this, `--cpu:arm32` left `bits` at the host's
+  ## width: the whole 32-bit target was type-checked with a 64-bit `int`.
+  result = platform.findCPU(symbol, config.targetCPU)
+  if result and not config.bitsExplicit:
+    config.bits = platform.CPU[config.targetCPU].intSize
+
+proc setTargetOS*(config: var NifConfig; symbol: string): bool =
+  # `findOS`, not `nameToOS`: the first enum value is the bare-metal target now
+  # (`osEmbedded`), so a typo must still be rejected rather than quietly
+  # selecting it.
+  result = platform.findOS(symbol, config.targetOS)
+
+proc parseConfig(c: Cursor; result: var NifConfig) =
+  ## Interprets the single tree at `c`; unknown tags are searched
+  ## recursively for known sections.
+  var c = c
+  if c.isTagLit:
+    case globalTags.tags[c.cursorTagId]
+    of "defines":
+      c.into:
+        while c.hasMore:
+          if c.isStringLit:
+            result.addDefine pool.strings[c.strId]
+          skip c
+    of "paths":
+      c.into:
+        while c.hasMore:
+          if c.isStringLit:
+            result.paths.add pool.strings[c.strId]
+          skip c
+    of "nimblepaths":
+      c.into:
+        while c.hasMore:
+          if c.isStringLit:
+            result.nimblePaths.add pool.strings[c.strId]
+          skip c
+    of "intbits":
+      c.into:
+        if c.isIntLit:
+          result.bits = int c.intVal
+          result.bitsExplicit = true
+        while c.hasMore: skip c
+    of "compat":
+      c.into:
+        if c.isIntLit:
+          result.compat = bool(c.intVal)
+        while c.hasMore: skip c
+    of "mm":
+      c.into:
+        if c.isStringLit:
+          result.mm = toMM(pool.strings[c.strId])
+        while c.hasMore: skip c
+    else:
+      c.into:
+        while c.hasMore:
+          parseConfig(c, result)
+          skip c
+
+proc parseNifConfig*(configFile: string; result: var NifConfig) =
+  var r = nifreader.open(configFile)
+  var buf = createTokenBuf()
+  nifcoreparse.parse(r, buf)   # reads directives + the tree into `buf`
+  nifreader.close(r)
+  var c = beginRead(buf)
+  parseConfig(c, result)
+proc expandMM*(config: NifConfig; path: string): string =
+  ## Expands the `$MM` placeholder in an `include` path to the module implementing
+  ## the selected memory management strategy: `"$MM"` -> `"system/atomicarc"` for
+  ## a strategy that ships with the stdlib, and to `--mm`'s value as written when
+  ## that is the path of a runtime of the user's own. What comes out is resolved
+  ## like any other `include` path, so an absolute path, one found via `--path`
+  ## and a `$VAR`-relative one (`resolveFile`'s environment-variable rule, which
+  ## only a `--mm` path can put there) all work.
+  result = path
+  if result.endsWith(MmPlaceholder):
+    when defined(nimony):
+      result.shrink result.len - MmPlaceholder.len
+    else:
+      result.setLen result.len - MmPlaceholder.len
+    if isStrategyName(config.mm): result.add MmDir
+    result.add config.mm
+
+proc mmName*(config: NifConfig): string =
+  ## The strategy's name, the way `defined(gcName)` spells it. For a runtime
+  ## given as a path that is the module's basename, so `--mm:../rt/myGc.nim`
+  ## still makes `defined(gcMyGc)` true.
+  result = normalize(splitFile(config.mm).name)
+
+proc isDefined*(config: NifConfig; symbol: string): bool =
+  var ignored = ""
+  if config.defineValue(symbol, ignored):
+    # `-d:key=value` defines `key`, so compare the name half, not the whole entry
+    result = true
+  elif cmpIgnoreStyle(symbol, platform.CPU[config.targetCPU].name) == 0:
+    result = true
+  elif cmpIgnoreStyle(symbol, platform.OS[config.targetOS].name) == 0:
+    result = true
+  elif cmpIgnoreStyle(symbol, config.ccKey) == 0:
+    result = true
+  else:
+    case symbol.normalize
+    # `arm` is what code that predates the `arm32` rename says, and what code
+    # shared with Nim says. The canonical name moved; the predicate did not.
+    of "arm": result = config.targetCPU == cpuArm
+    of "x86": result = config.targetCPU == cpuI386
+    of "itanium": result = config.targetCPU == cpuIa64
+    of "x8664": result = config.targetCPU == cpuAmd64
+    of "posix", "unix":
+      result = config.targetOS in {osLinux, osMorphos, osSkyos, osIrix, osPalmos,
+                            osQnx, osAtari, osAix,
+                            osHaiku, osVxWorks, osSolaris, osIllumos, osNetbsd,
+                            osFreebsd, osOpenbsd, osDragonfly, osMacosx, osIos,
+                            osAndroid, osNintendoSwitch, osFreeRTOS, osCrossos, osZephyr, osNuttX}
+    of "linux":
+      result = config.targetOS in {osLinux, osAndroid}
+    of "bsd":
+      result = config.targetOS in {osNetbsd, osFreebsd, osOpenbsd, osDragonfly, osCrossos}
+    of "freebsd":
+      result = config.targetOS in {osFreebsd, osCrossos}
+    of "emulatedthreadvars":
+      result = platform.OS[config.targetOS].props.contains(ospLacksThreadVars)
+    of "msdos": result = config.targetOS == osDos
+    of "mswindows", "win32": result = config.targetOS == osWindows
+    of "macintosh":
+      result = config.targetOS in {osMacos, osMacosx, osIos}
+    of "osx", "macosx":
+      result = config.targetOS in {osMacosx, osIos}
+    of "sunos": result = config.targetOS in {osSolaris, osIllumos}
+    of "freertos", "lwip":
+      result = config.targetOS == osFreeRTOS
+    of "littleendian": result = CPU[config.targetCPU].endian == littleEndian
+    of "bigendian": result = CPU[config.targetCPU].endian == bigEndian
+    of "cpu8": result = config.bits == 8
+    of "cpu16": result = config.bits == 16
+    of "cpu32": result = config.bits == 32
+    of "cpu64": result = config.bits == 64
+    of "nimrawsetjmp":
+      result = config.targetOS in {osSolaris, osNetbsd, osFreebsd, osOpenbsd,
+                            osDragonfly, osMacosx, osIllumos}
+    of "executable": result = config.appType in {appConsole, appGui}
+    of "library": result = config.appType in {appLib, appStaticLib}
+    of "dll": result = config.appType == appLib
+    of "staticlib": result = config.appType == appStaticLib
+    of "consoleapp": result = config.appType == appConsole
+    of "guiapp": result = config.appType == appGui
+    # `--mm:arc` makes `defined(gcArc)` true, `--mm:atomicArc` `defined(gcAtomicArc)`,
+    # and so on for a strategy this compiler has never heard of -- including one
+    # the user passed by path, which `mmName` reduces to its basename. Both that
+    # and `symbol` here are normalized, so the two spellings meet.
+    else: result = config.mm.len > 0 and symbol.normalize == "gc" & config.mmName
+
+const
+  PlatformAliases = ["arm", "x86", "itanium", "x8664", "posix", "unix", "bsd",
+    "msdos", "mswindows", "win32", "macintosh", "osx", "sunos", "lwip"]
+    ## The `defined()` names `isDefined` derives from the target OS/CPU besides
+    ## the OS/CPU names themselves. Endianness and `cpuN` are not platform
+    ## facts: a portable bundle has one pointer width and one byte order.
+
+proc isPlatformName*(symbol: string): bool =
+  ## True for a name whose `defined()` is a fact about the target OS or CPU.
+  ## Under `.feature: "totalWhens"` a `when` over such names is not resolved
+  ## by sem but becomes a Leng `(defined "a" ...)`.
+  let s = symbol.normalize
+  if s in PlatformAliases: return true
+  for os in OS:
+    if s == os.name.normalize: return true
+  for cpu in CPU:
+    if s == cpu.name.normalize: return true
+  result = false
+
+proc platformFacts*(config: NifConfig): seq[string] =
+  ## Every platform name `defined()` holds for on the configured target, in
+  ## normalized spelling. The driver passes them to the backend as `--plat:x`
+  ## so `(defined "a")` in Leng means what `defined()` means in the frontend.
+  result = @[]
+  var names = newSeq[string]()
+  for os in OS: names.add os.name.normalize
+  for cpu in CPU: names.add cpu.name.normalize
+  for a in PlatformAliases: names.add a
+  for n in names:
+    if n notin result and config.isDefined(n): result.add n
+
+when isMainModule:
+  var conf = default(NifConfig)
+  parseNifConfig "src/nifler/nifler.cfg.nif", conf
+  echo $conf.bits

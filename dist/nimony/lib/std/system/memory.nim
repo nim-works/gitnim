@@ -1,0 +1,284 @@
+## Low-level memory primitives and the allocators for Nimony.
+##
+## The default allocator is the native one — a literal port of Nim 2's
+## `lib/system/{alloc,osalloc}.nim` (page-chunk TLSF: segregated small cells,
+## coalescing big chunks, huge mmap; owner-stamped lock-free deferred free for
+## cross-thread deallocations). The driver defines `nimNativeAlloc` for every
+## backend, because the libc-free stdlib is the default (`nimony.nim`); the
+## mimalloc shim is the opt-out, reached with `-d:useMimalloc` or `-d:useLibc`,
+## and the native backend always uses the native allocator regardless.
+##
+## The user-facing `alloc`/`dealloc`/`realloc`/`allocatedSize` wrappers are
+## `func` (noSideEffect) so they remain usable inside the `func`s of pure data
+## structures (see seqimpl.nim / stringimpl.nim). Mutating the per-thread heap
+## is an implementation detail invisible to callers, so each wrapper launders
+## the side-effecting MemRegion proc through `{.cast(noSideEffect).}`.
+##
+## `-d:nimMaxHeap=N` caps the heap at N megabytes and `-d:nimHardenOutOfMem`
+## makes that cap recoverable; both live in the ported allocator, see below.
+
+# --- C memory intrinsics (needed by the allocator, hence defined first) ----
+func c_memcpy(dest, src: pointer; size: csize_t) {.importc: "memcpy", header: "<string.h>".}
+func c_memcmp(a, b: pointer; size: csize_t): cint {.importc: "memcmp", header: "<string.h>".}
+func c_memset(dest: pointer; val: cint; size: csize_t) {.importc: "memset", header: "<string.h>".}
+
+# --- block memory operations on locations -----------------------------------
+# Unlike `copyMem`/`zeroMem`/`cmpMem` these take no pointers: the operand is the
+# variable (or field, or element) itself, and the byte count defaults to the
+# size of its type. Without an `addr` nothing forces a local into memory, so the
+# native back end lowers `zeroMemIns(x)` on a register-sized local as `x = 0`,
+# `copyMemIns(x, y)` as a move and `cmpMemIns(x, y)` as a compare, and an
+# aggregate or an array span as straight-line memory operations. With an
+# explicit `size` the operation covers that many bytes starting at the location
+# (an array span); the regions of a copy must not overlap. Only a `size` that is
+# not a literal runs a loop.
+
+func zeroMemIns*[T](dest: var T) {.intrinsic: "zeroMemIns".}
+  ## Sets every byte of `dest` to zero. Runs no destructor: like `zeroMem`, it is
+  ## for plain data.
+func zeroMemIns*[T](dest: var T; size: int) {.intrinsic: "zeroMemIns".}
+  ## Sets `size` bytes starting at `dest` to zero.
+func copyMemIns*[T](dest: var T; src: T) {.intrinsic: "copyMemIns".}
+  ## Copies the bytes of `src` to `dest`. Runs no hook: for plain data.
+func copyMemIns*[T](dest: var T; src: T; size: int) {.intrinsic: "copyMemIns".}
+  ## Copies `size` bytes starting at `src` to `dest`. The regions must not overlap.
+func cmpMemIns*[T](a, b: T): int32 {.intrinsic: "cmpMemIns".}
+  ## Compares the bytes of `a` and `b` in memory order; the sign of the result
+  ## is that of `memcmp`'s (its magnitude is unspecified).
+func cmpMemIns*[T](a, b: T; size: int): int32 {.intrinsic: "cmpMemIns".}
+  ## Compares `size` bytes starting at `a` and `b`.
+
+func copyMem*(dest, src: pointer; size: int) {.inline.} =
+  ## Copies `size` bytes from `src` to `dest`. The regions must not overlap.
+  c_memcpy(dest, src, csize_t size)
+
+func moveMem*(dest, src: pointer; size: int) =
+  ## Copies `size` bytes from `src` to `dest`, correctly handling the case
+  ## where the two regions overlap (unlike `copyMem`).
+  ##
+  ## Implemented entirely on top of `copyMem`/`memcpy` so the backend only has
+  ## to support one memory-copy intrinsic. Disjoint regions (the common case)
+  ## go straight through a single `copyMem`. Overlapping regions are copied in
+  ## chunks that bounce through a small stack buffer: `src -> tmp -> dest`. The
+  ## temporary is disjoint from both regions, so each `copyMem` is well-defined;
+  ## the chunks are still processed in the direction that does not clobber bytes
+  ## that later chunks still have to read (front-to-back when `dest` is below
+  ## `src`, back-to-front otherwise).
+  if size <= 0 or dest == src: return
+  let d = cast[uint](dest)
+  let s = cast[uint](src)
+  if d + uint(size) <= s or s + uint(size) <= d:
+    # regions are disjoint: a single memcpy is safe and fast
+    c_memcpy(dest, src, csize_t size)
+  else:
+    const ChunkSize = 256
+    var tmp {.noinit.}: array[ChunkSize, byte]
+    let dp = cast[ptr UncheckedArray[byte]](dest)
+    let sp = cast[ptr UncheckedArray[byte]](src)
+    if d < s:
+      # dest below src: each chunk's dest write stays below the next chunk's
+      # src read, so go front-to-back.
+      var off = 0
+      while off < size:
+        let c = min(ChunkSize, size - off)
+        c_memcpy(addr tmp[0], addr sp[off], csize_t c)
+        c_memcpy(addr dp[off], addr tmp[0], csize_t c)
+        inc off, c
+    else:
+      # dest above src: go back-to-front.
+      var off = size
+      while off > 0:
+        let c = min(ChunkSize, off)
+        off -= c
+        c_memcpy(addr tmp[0], addr sp[off], csize_t c)
+        c_memcpy(addr dp[off], addr tmp[0], csize_t c)
+
+func cmpMem*(a, b: pointer; size: int): int {.inline.} =
+  ## Lexicographically compares `size` bytes at `a` and `b`.
+  result = c_memcmp(a, b, csize_t size)
+
+func zeroMem*(dest: pointer; size: int) {.inline.} =
+  ## Sets `size` bytes at `dest` to zero.
+  c_memset(dest, 0, csize_t size)
+
+# The `-d:nimMaxHeap=N` heap cap and its recoverable companion
+# `-d:nimHardenOutOfMem` live in the ported allocator (`system/alloc.nim`), where
+# the occupancy they check is already tracked. Keeping the accounting there
+# rather than in the wrappers below is what keeps it free -- no second layer of
+# bookkeeping on every allocation -- and it covers the default configuration,
+# since `nimNativeAlloc` is the default. A `-d:useMimalloc` build ignores both.
+
+when not defined(nimNativeAlloc):
+  # Note: `-d:valgrind` does nothing here. It instruments the native allocator
+  # (`system/valgrind.nim`), and this build uses mimalloc, whose heap valgrind
+  # already understands through mimalloc's own `-DMI_TRACK_VALGRIND=1`.
+  #
+  # This ought to be a `{.error.}` — a flag that silently produces a build which
+  # looks instrumented and tracks nothing is the worst of both. Nimony rejects a
+  # standalone `{.error.}` pragma inside the `system` include chain
+  # ("unsupported pragma"), so the check cannot live here yet. `hastur
+  # nativevalgrind`, which is how the flag is meant to be reached, always
+  # compiles through `nimony n` and so cannot land in this branch.
+  include mimalloc
+else:
+  # ----------------------------------------------------------------------
+  # Prelude: the handful of symbols the ported allocator expects from the
+  # rest of Nim's `system`/`mmdisp`. (Constants come from Nim's bitmasks.nim.)
+  # ----------------------------------------------------------------------
+  const
+    PageShift = 12
+    PageSize = 1 shl PageShift
+    PageMask = PageSize - 1
+    MemAlignShift = 4
+    MemAlign = 1 shl MemAlignShift # 16
+    BitsPerPage = PageSize div MemAlign
+    UnitsPerPage = BitsPerPage div (sizeof(int) * 8)
+    TrunkShift = 9
+    BitsPerTrunk = 1 shl TrunkShift
+    TrunkMask = BitsPerTrunk - 1
+    IntsPerTrunk = BitsPerTrunk div (sizeof(int) * 8)
+  when sizeof(int) == 8:
+    const IntShift = 6
+  else:
+    const IntShift = 5
+  const IntMask = (1 shl IntShift) - 1
+
+  const
+    overwriteFree = false
+    coalescRight = true
+    coalescLeft = true
+    logAlloc = false
+    hasThreadSupport = true    # owner-stamped lock-free deferred free
+    reallyOsDealloc = false    # keep pages mapped (matches Nim's macosx/arm default)
+    UseDestructors = true      # Nimony is always destructor-based; selects the
+                               # gcDestructors code paths in the ported alloc.nim
+    usesRegionHandles = hasThreadSupport and UseDestructors
+      # Chunks are owned by a permanent `RegionHandle`, not by the thread's
+      # `MemRegion` (a threadvar that dies with its thread); see alloc.nim.
+
+  template sysAssert(cond, msg: untyped) = discard
+
+  proc raiseOutOfMem() {.noinline, noreturn.} =
+    # Reached only when the OS itself refuses to map pages; nothing to recover.
+    # `noreturn` because `cAbort` is, and saying so is what lets a caller whose
+    # only other arm assigns `result` be proved to initialise it — which is how
+    # the bare-metal `osAllocPages` typechecks at all.
+    cAbort()
+
+  template `+!`(p: pointer; x: int): pointer = cast[pointer](cast[int](p) + x)
+  template `-!`(p: pointer; x: int): pointer = cast[pointer](cast[int](p) - x)
+
+  proc align(address, alignment: int): int {.inline.} =
+    result = (address + (alignment - 1)) and not (alignment - 1)
+
+  # unsigned-wraparound operators the allocator relies on
+  template `+%`(x, y: int): int = cast[int](cast[uint](x) + cast[uint](y))
+  template `-%`(x, y: int): int = cast[int](cast[uint](x) - cast[uint](y))
+  template `*%`(x, y: int): int = cast[int](cast[uint](x) * cast[uint](y))
+  template `%%`(x, y: int): int = cast[int](cast[uint](x) mod cast[uint](y))
+  template `<%`(x, y: int): bool = cast[uint](x) < cast[uint](y)
+  template `<=%`(x, y: int): bool = cast[uint](x) <= cast[uint](y)
+  template `>%`(x, y: int): bool = cast[uint](x) > cast[uint](y)
+
+  # The atomics the deferred-free path needs under `hasThreadSupport`
+  # (`atomicLoadN`/`atomicStoreN`/`atomicExchangeN`/`atomicCompareExchangeN`
+  # + `ATOMIC_*` orders) come from `system/atomintrin`, included earlier. The
+  # explicit-`ptr T` builtin style also sidesteps Nimony's var-aliasing
+  # rejection on `atomicCompareExchangeN(addr head, addr elem.next, ...)`.
+
+  # alloc.nim's dirty templates and intrusive generics carry per-routine
+  # `{.untyped.}` so their bodies are checked at instantiation. We deliberately
+  # do not enable the `untyped` feature module-wide here — it would leak into
+  # seqimpl/stringimpl and the mm strategy and miscompile their `{.cast(noSideEffect).}`.
+
+  # --- the ported allocator (alloc.nim itself `include`s osalloc) ----------
+  include "alloc"
+
+  # --- user-facing API: `func` over a per-thread global MemRegion ----------
+  var allocator {.threadvar.}: MemRegion
+
+  when usesRegionHandles:
+    proc nimAllocThreadInit*() =
+      ## A thread starts (`std/rawthreads`): check a region out of the pool,
+      ## or a fresh handle. Must precede the thread's first allocation, since
+      ## chunks are stamped with the region's handle.
+      acquireMemRegion(allocator)
+
+    proc nimAllocThreadTeardown*() =
+      ## A thread ends: its region returns to the pool, with the handle that
+      ## still owns every chunk it allocated and receives their foreign frees.
+      releaseMemRegion(allocator)
+
+    nimAllocThreadInit() # the main thread
+
+  func alloc*(size: int): pointer =
+    ## Allocates `size` bytes of uninitialized memory.
+    {.cast(noSideEffect).}:
+      {.assume: size >= 0.}
+      result = alloc(allocator, size)
+
+  func alloc0*(size: int): pointer =
+    ## Allocates `size` bytes of zero-initialized memory.
+    {.cast(noSideEffect).}:
+      {.assume: size >= 0.}
+      result = alloc0(allocator, size)
+
+  func realloc*(p: pointer; size: int): pointer =
+    ## Grows or shrinks the allocation `p` to `size` bytes, preserving contents.
+    {.cast(noSideEffect).}:
+      {.assume: size >= 0.}
+      result = realloc(allocator, p, size)
+
+  func dealloc*(p: pointer) =
+    ## Frees memory previously returned by `alloc`/`alloc0`/`realloc`.
+    {.cast(noSideEffect).}:
+      dealloc(allocator, p)
+
+  func allocatedSize*(p: pointer): int =
+    ## Usable bytes of the allocation `p` (what seq/string capacity relies on).
+    {.cast(noSideEffect).}:
+      result = ptrSize(p)
+
+  proc getOccupiedMem*(): int =
+    ## Bytes owned by the current thread's heap that currently hold data.
+    result = getOccupiedMem(allocator)
+
+  proc getFreeMem*(): int =
+    ## Bytes owned by the current thread's heap that are free for reuse.
+    result = getFreeMem(allocator)
+
+  proc getTotalMem*(): int =
+    ## Total bytes the current thread's heap has obtained from the OS.
+    result = getTotalMem(allocator)
+
+# --- fixed-size allocation (emitted by the compiler for `ref` objects) -----
+func allocFixed*(size: int): pointer =
+  ## Allocates `size` bytes of uninitialized memory (compiler `new`/ref hook).
+  ## Not `inline`: the compiler emits cross-module references to this symbol
+  ## from generated `=destroy` hooks, so it must have external linkage.
+  result = alloc(size)
+
+func deallocFixed*(p: pointer) =
+  ## Frees memory allocated by `allocFixed`.
+  dealloc(p)
+
+# --- out-of-memory handling ------------------------------------------------
+var missingBytes {.threadvar.}: int
+
+proc continueAfterOutOfMem*(size: int) {.nimcall.} =
+  ## Default out-of-memory handler: accumulates missing bytes so runtime code can react gracefully.
+  if missingBytes < high(int) - size:
+    missingBytes = missingBytes + size
+  else:
+    missingBytes = high(int)
+
+proc threadOutOfMem*(): bool =
+  ## True if the current thread previously ran out of memory (recorded by the OOM handler).
+  missingBytes > 0
+
+var oomHandler: proc (size: int) {.nimcall.} = continueAfterOutOfMem
+
+proc setOomHandler*(handler: proc (size: int) {.nimcall.}) {.inline.} =
+  ## Installs the procedure invoked when allocation fails (`size` is the attempted allocation).
+  # XXX needs atomic store here
+  oomHandler = handler
