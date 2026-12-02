@@ -1,242 +1,133 @@
-# [gitnim](https://gitnim.com/)
+# gitnim
 
 [![tests](https://github.com/nim-works/gitnim/workflows/CI/badge.svg?branch=master)](https://github.com/nim-works/gitnim/actions?query=workflow%3ACI)
-![version-1-0](https://img.shields.io/badge/nim-1.0.11-informational?style=flat&logo=nim)
-![version-1-2](https://img.shields.io/badge/nim-1.2.13-informational?style=flat&logo=nim)
-![version-1-4](https://img.shields.io/badge/nim-1.4.9-informational?style=flat&logo=nim)
-![version-1-6](https://img.shields.io/badge/nim-1.6.11-informational?style=flat&logo=nim)
-![version-2-0](https://img.shields.io/badge/nim-2.0.3-informational?style=flat&logo=nim)
-![devel](https://img.shields.io/badge/nim-2.1.1-informational?style=flat&logo=nim)
-[![License](https://img.shields.io/badge/license-MIT-brightgreen)](#license)
-[![Matrix](https://img.shields.io/badge/chat-on%20matrix-brightgreen)](https://matrix.to/#/#disruptek:matrix.org)
 
-choosenim for choosey nimions
+gitnim installs Nim and switches between Nim versions with git.
 
-## What Is It?
+This repository has one branch for each Nim release, such as `2.4.3`. A
+branch holds the files of the upstream Nim nightly build for that release.
+Tags such as `devel`, `stable` and `version-2-4` point at release branches,
+and they move when new builds arrive. The `master` branch holds only the
+gitnim tools.
 
-The aim of this tool is two-fold:
+The `git nim` command lists the releases and switches between them.
 
-- Provide an easy way to install the Nim compiler and tools.
-- Manage multiple Nim installations and allow them to be selected on-demand.
+## Requirements
 
-Basically, it gits nim for you.
+- Linux or macOS
+- a POSIX shell
+- `git` 2.31 or later
+- `curl`
+- `tar` with xz support
+- `sha256sum` or `shasum`
 
-## Okay, But I Heard It Was Different.  And, Like, Scary?
+## Install
 
-Yes, it's different.  But not in a scary way; it's open and simple.
-
-This program adds a git subcommand for Nim `git nim` and installs itself
-next to your Nim compiler so that if your compiler is in your `PATH`, so is
-**gitnim**.
-
-## It Installs Itself?  Wait, Maybe It's Already Installed...
-
-No, nimpleton, it's not already installed. 🤦
-
-When you compile the source code, `gitnim.nim`, the output is a binary adjacent
-to your `nim` compiler and named `git-nim`.
-
-This binary is detected by `git` such that `git nim` is a command you can run
-on the command-line and it will do a thing.
-
-## Yeah, Okay, a `git` Subcommand.  But What Does It Do?
-
-The `git nim` subcommand allows you to choose from precompiled Nim releases and
-download or install them by managing your Nim installation as any other git
-repository.
-
-## So?  Why Should I Care?  I Already Have Nim Installed.
-
-Yeah, well, you can keep using your current Nim installation. 🤷
-
-The aim of this tool is two-fold:
-
-- Provide an easy way to install the Nim compiler and tools.
-- Manage multiple Nim installations and allow them to be selected on-demand.
-
-If you don't need either of these features, then **gitnim** is not for you.
-
-## So It's a Git Repo with Branches Matching Nim Versions?  Is That All?
-
-This Nim repository also links to the community distribution from
-https://github.com/nim-works/dist, which is a hand-curated monorepo holding the
-most useful Nim modules from the ecosystem. It is a submodule at `community/`.
-
-The `dist/` directory belongs to Nim itself. It holds the packages that the
-compiler and its tools need, such as `checksums`, exactly as upstream ships
-them.
-
-## Okay, So What Makes That a Feature I Should Care About?
-
-When run, **gitnim** displays or switches branches in the Nim repository and
-updates the **community** submodules to ensure you always have easy access to
-the latest features and fixes _as matched to your active compiler_.
-
-## And the Compiler Binaries?
-
-They are not in the repository. Each release branch carries a `gitnim.lock`
-file which names the upstream nightly build, with a download URL and a sha256
-digest for each platform. **gitnim** downloads the binaries for your platform
-when you first select the branch, verifies them, and keeps them in a cache
-under `.git/gitnim/`. Switching back to a branch you used before needs no
-network.
-
-Branches up to `2.2.2` predate this scheme. They carry `linux_x64` binaries in
-the repository, and **gitnim** still switches to and from them.
-
-## Y'know, That Actually Makes A Lot Of Sense.
-
-Yeah, I know.  You're welcome.
-
-## Installation
-
-### Requirements
-
-A POSIX shell, `git`, `curl`, `tar` with xz support, and either `sha256sum` or
-`shasum`. Binaries exist for Linux and macOS on the architectures that the
-upstream nightlies support.
-
-### Clone the Repository
-
-We use git for distribution; what else?
+Clone a release. Use `--filter=blob:none`, because the history is large:
 
 ```bash
-$ git clone --filter=blob:none --branch devel https://github.com/nim-works/gitnim /somewhere
+$ git clone --filter=blob:none --branch version-2-4 https://github.com/nim-works/gitnim ~/nims
 ```
 
-The `--filter=blob:none` option makes git download file contents only when a
-checkout needs them. The history is large, so use it. The `--branch` option
-names a branch or a tag to start from.
-
-### Add `bin` to `$PATH`
-
-A critical step; humor me on this one. The location of the compiler is used to
-infer the installation directory for **gitnim** itself.
+Put its `bin/` directory on your `PATH`:
 
 ```bash
-$ export PATH=/somewhere/bin:$PATH
+$ export PATH=~/nims/bin:$PATH
 ```
 
-### Run **gitnim**
+Run `git nim`:
 
 ```bash
 $ git nim
 ```
 
-The first time, `bin/git-nim` is a small shell script. It downloads and
-verifies the compiler binaries for your platform, builds **gitnim** from the
-`gitnim/` directory with that compiler, and then runs it. It also installs a
-`post-checkout` hook, so that `bin/` follows `gitnim.lock` even when you use
-`git checkout` yourself.
+Before it lists the releases, the first run does these steps:
 
-After that, the script runs the built program directly. It builds again only
-when the `gitnim/` directory changes.
+1. It downloads the compiler binaries for your platform and checks their
+   sha256 digests.
+2. It builds the `git nim` program from the `gitnim/` directory with that
+   compiler.
+3. It installs a `post-checkout` hook in the clone.
 
+## Use
 
-## Usage
-
-### List Available Releases
-
-With no additional arguments, `git nim` will check the network for updates and
-present the available Nim releases for selection.
-
-It fetches all branches and tags, and it accepts moved tags. It moves the
-`community` submodule to the tip of the branch that `.gitmodules` names, and
-then updates the community modules from the network.
+### List the releases
 
 ```bash
 $ git nim
 ```
-![git nim](https://github.com/nim-works/gitnim/raw/master/docs/gitnim.svg "git nim")
 
-### Choose a Release by Version
+This command does these steps:
 
-When a version is provided, `git nim` will switch to that version immediately
-without querying the network, provided the version exists locally.
+1. It fetches all branches and tags, including tags that moved.
+2. It updates the community distribution to the tip of its branch.
+3. It lists the branches and tags.
 
-The compiler binaries come from the cache if you used that build before. The
-`community` submodule moves to the commit that the branch records. Modules
-come from the network only if they are missing.
+### Switch to a release
 
 ```bash
-$ git nim 1.4.3
-```
-![git nim 1.4.3](https://github.com/nim-works/gitnim/raw/master/docs/gitnim143.svg "git nim 1.4.3")
-
-### Choose a Release by Tag
-
-When a tag is provided, `git nim` will switch to the tagged version immediately
-without querying the network, provided the tagged reference exists locally.
-
-The binaries and the `community` submodule follow the same rules as for a
-version.
-
-```bash
+$ git nim 2.4.3
 $ git nim devel
 ```
-![git nim devel](https://github.com/nim-works/gitnim/raw/master/docs/gitnimdevel.svg "git nim devel")
 
-```bash
-$ git nim stable
-```
-![git nim stable](https://github.com/nim-works/gitnim/raw/master/docs/gitnimstable.svg "git nim stable")
+The argument is a branch, a tag, or a commit. A branch of a remote also works,
+such as `jeff/2.4.3`.
 
-### Use the Community Distribution
+A switch uses the network only to get binaries, modules and commits that are
+not on your computer yet.
 
-Add the `community` directory to the search path of your project.
+### Use the community distribution
+
+The `community/` directory is a submodule of
+[nim-works/dist](https://github.com/nim-works/dist). That repository collects
+Nim packages, with one branch for each Nim version. Each release branch pins
+one commit of it.
+
+To use it in a project, add it to the search path:
 
 ```bash
 $ echo '--path:"$nim/community"' >> nim.cfg
 ```
 
-Modules that the current branch of the distribution does not list move to
-`community/.attic`, so that you cannot import them by accident. They come back
-when you switch to a branch that lists them.
+`git nim` moves the modules that the current commit does not list to
+`community/.attic/`. It moves them back when a later commit lists them again.
 
-## Advanced Usage
+The `dist/` directory is a different thing. It belongs to Nim, and it holds
+packages that the compiler needs, such as `checksums`.
 
-### Creating Your Own Nim Distribution
+## How the binaries work
+
+Release branches do not contain compiler binaries. Each one has a
+`gitnim.lock` file, which names the upstream build. For each platform, the file
+gives a download URL and a sha256 digest.
+
+- `bin/git-nim` is a shell script. It puts the binaries for your platform into
+  `bin/`, then it runs the program that it built from `gitnim/`.
+- Downloaded binaries are kept under `.git/gitnim/builds/`, so a switch back to
+  an earlier build needs no network. To free the space, delete that directory.
+- The `post-checkout` hook updates `bin/` after a plain `git checkout`, too.
+
+Branches up to `2.2.2` are older. They contain `linux_x64` binaries in `bin/`,
+and their community distribution is at `dist/`. `git nim` can switch to them
+and back.
+
+## Your own releases and tags
+
+Release branches and tags are ordinary git refs, so you can make and share
+your own:
+
 ```bash
-$ git checkout -b "my favorite nims"
+$ git checkout -b my-nim
+$ git tag -a works-for-me -m "the one that builds my project"
+$ git push origin my-nim works-for-me
+$ git nim works-for-me
 ```
 
-### Publishing Your Nim Distribution
-```bash
-$ git remote rename origin upstream
-$ git remote add origin "git@github.com:your_name/gitnim.git"
-$ git push --set-upstream origin "your branch name"
-```
+## Maintainers
 
-### Adding a Custom Release Tag
-```bash
-$ git tag -a "tag_name" -m "your description"
-```
-
-### Sharing Your Tags With Others
-```bash
-$ git push --tags
-```
-
-### Revoking Your Tags With Others
-```bash
-$ git push --delete origin tag_name
-```
-
-### Adding a Friend's Tags
-```bash
-$ git remote add jeff https://github.com/jeff/gitnim
-```
-
-### Using a Friend's Tag
-```bash
-$ git nim jeff/1.3.3
-```
-
-## Contributing
-
-[https://github.com/nim-works/gitnim](https://github.com/nim-works/gitnim)
-
-[How the release branches are made](docs/maintaining.md)
+[docs/maintaining.md](docs/maintaining.md) describes how the release branches
+are made, and how the `gitnim-admin` program and CI make them.
 
 ## License
+
 MIT
